@@ -5,6 +5,9 @@ require_once __DIR__ . '/ui.php';
 // Charger les fonctions huitaine si l'utilisateur est connecté
 if (isLoggedIn() && file_exists(__DIR__ . '/../includes/huitaine_functions.php')) {
     require_once __DIR__ . '/../includes/huitaine_functions.php';
+    // Alertes J-2 / J-1 / J et rejet des huitaines expirées : au plus une fois par quart d'heure,
+    // sans tâche planifiée (indispensable en production, où aucun cron ne tourne)
+    huitaineTraitementPeriodique();
 }
 
 /**

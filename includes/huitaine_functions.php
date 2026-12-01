@@ -283,19 +283,108 @@ function rejeterHuitainesExpirees() {
     $stmt = $pdo->query($sql);
     $huitaines_expirees = $stmt->fetchAll();
 
+    require_once __DIR__ . '/workflow.php';
+
     foreach ($huitaines_expirees as $huitaine) {
-        // Mettre à jour la huitaine (le trigger mettra à jour le dossier)
-        $sql = "UPDATE huitaine SET statut = 'rejete' WHERE id = ?";
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([$huitaine['id']]);
+        // Une huitaine à la fois : un échec n'empêche pas de traiter les suivantes
+        $transaction_locale = !$pdo->inTransaction();
+        try {
+            if ($transaction_locale) {
+                $pdo->beginTransaction();
+            }
 
-        // Notification de rejet
-        creerNotificationHuitaine($huitaine['id'], 'rejete');
+            // 1. Le dossier est rejeté par le moteur du circuit (historique du dossier, notifications du
+            //    Chef de Service et du chef de commission). Action du « système », attribuée à qui a ouvert
+            //    la huitaine. Fait AVANT de clore la huitaine : le trigger after_huitaine_regularisation,
+            //    s'il est installé, rejetterait sinon le dossier lui-même, sans historique ni notification.
+            $stmt = $pdo->prepare('SELECT statut FROM dossiers WHERE id = ?');
+            $stmt->execute([$huitaine['dossier_id']]);
+            if ($stmt->fetchColumn() === 'en_huitaine') {
+                $r = executerTransition('rejet_huitaine_expiree', $huitaine['dossier_id'], $huitaine['created_by'], 'systeme',
+                    'Rejet automatique : délai de huitaine expiré le ' . date('d/m/Y', strtotime($huitaine['date_limite']))
+                    . ' sans régularisation (' . $huitaine['type_irregularite'] . ')');
+                if (!$r['ok']) {
+                    throw new RuntimeException($r['message']);
+                }
+            }
 
-        $rejets++;
+            // 2. La huitaine est close. Selon les bases, un trigger met aussi à jour le dossier et
+            //    l'historique de la huitaine : chaque écriture ci-dessous est donc sans effet si déjà faite.
+            $pdo->prepare("UPDATE huitaine SET statut = 'rejete' WHERE id = ? AND statut = 'en_cours'")
+                ->execute([$huitaine['id']]);
+            $pdo->prepare('UPDATE dossiers SET huitaine_active_id = NULL WHERE id = ? AND huitaine_active_id = ?')
+                ->execute([$huitaine['dossier_id'], $huitaine['id']]);
+            $stmt = $pdo->prepare("SELECT COUNT(*) FROM historique_huitaine WHERE huitaine_id = ? AND action = 'rejet_auto'");
+            $stmt->execute([$huitaine['id']]);
+            if (!$stmt->fetchColumn()) {
+                $pdo->prepare("INSERT INTO historique_huitaine (huitaine_id, action, description, user_id)
+                               VALUES (?, 'rejet_auto', 'Rejet automatique : délai de huitaine expiré', ?)")
+                    ->execute([$huitaine['id'], $huitaine['created_by']]);
+            }
+
+            if ($transaction_locale) {
+                $pdo->commit();
+            }
+            $rejets++;
+        } catch (Exception $e) {
+            if ($transaction_locale && $pdo->inTransaction()) {
+                $pdo->rollBack();
+            }
+            error_log('Huitaine ' . $huitaine['id'] . ' non rejetée : ' . $e->getMessage());
+        }
     }
 
     return $rejets;
+}
+
+/**
+ * Traitement périodique des huitaines (alertes J-2, J-1, J et rejet à expiration), sans tâche planifiée.
+ *
+ * Appelé à chaque page vue par un utilisateur connecté (includes/header.php), il ne s'exécute
+ * réellement qu'une fois par intervalle, quel que soit le nombre d'utilisateurs : un verrou MySQL
+ * empêche deux exécutions simultanées et la date du dernier passage est conservée en base.
+ * Fonctionne donc en production (Railway) comme en local, sans cron à configurer.
+ * Le script cron/verifier_huitaines.php reste utilisable en complément.
+ */
+function huitaineTraitementPeriodique($intervalle_secondes = 900) {
+    global $pdo;
+    if (!$pdo || $pdo->inTransaction()) {
+        return;
+    }
+    try {
+        if (!$pdo->query("SELECT GET_LOCK('sgdi_huitaine', 0)")->fetchColumn()) {
+            return; // une autre page s'en occupe en ce moment
+        }
+        try {
+            // Table créée au premier passage (hors transaction : un CREATE TABLE valide la transaction en cours)
+            if (!$pdo->query("SHOW TABLES LIKE 'taches_planifiees'")->fetchColumn()) {
+                $pdo->exec("CREATE TABLE IF NOT EXISTS taches_planifiees (
+                    nom VARCHAR(50) PRIMARY KEY,
+                    derniere_execution DATETIME NOT NULL,
+                    resultat VARCHAR(255) NULL
+                ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4");
+            }
+            $stmt = $pdo->prepare("SELECT COUNT(*) FROM taches_planifiees
+                                   WHERE nom = 'huitaine' AND derniere_execution > NOW() - INTERVAL ? SECOND");
+            $stmt->execute([(int) $intervalle_secondes]);
+            if ($stmt->fetchColumn()) {
+                return; // déjà fait récemment
+            }
+            // Date enregistrée AVANT le traitement : une erreur ne provoque pas de nouvel essai à chaque page
+            $pdo->exec("INSERT INTO taches_planifiees (nom, derniere_execution) VALUES ('huitaine', NOW())
+                        ON DUPLICATE KEY UPDATE derniere_execution = NOW()");
+
+            $alertes = verifierEtEnvoyerAlertes();
+            $rejets = rejeterHuitainesExpirees();
+            $pdo->prepare("UPDATE taches_planifiees SET resultat = ? WHERE nom = 'huitaine'")
+                ->execute(["$alertes alerte(s), $rejets rejet(s)"]);
+        } finally {
+            $pdo->query("SELECT RELEASE_LOCK('sgdi_huitaine')");
+        }
+    } catch (Exception $e) {
+        // Ne jamais empêcher l'affichage d'une page
+        error_log('Traitement périodique des huitaines : ' . $e->getMessage());
+    }
 }
 
 /**
@@ -357,14 +446,40 @@ function creerNotificationHuitaine($huitaine_id, $type) {
     ];
 
     $message = $messages[$type] ?? "Action sur huitaine : $type";
+    $titres = ['creation' => 'Huitaine ouverte', 'regularise' => 'Huitaine régularisée', 'rejete' => 'Huitaine expirée'];
+    huitaineNotifier($huitaine, ($titres[$type] ?? 'Huitaine') . ' — ' . $huitaine['numero'], $message, 'huitaine_' . $type);
+}
 
-    // Créer la notification
-    createNotification(
-        $huitaine['created_by'],
-        'huitaine',
-        $message,
-        "modules/huitaine/view.php?id={$huitaine_id}"
-    );
+/**
+ * Personnes à prévenir pour une huitaine : qui l'a ouverte, le(s) Chef(s) de Service
+ * et les membres de la commission du dossier.
+ */
+function huitaineDestinataires(array $huitaine) {
+    global $pdo;
+    $ids = [(int) $huitaine['created_by']];
+    foreach ($pdo->query("SELECT id FROM users WHERE role = 'chef_service' AND actif = 1")->fetchAll(PDO::FETCH_COLUMN) as $id) {
+        $ids[] = (int) $id;
+    }
+    $stmt = $pdo->prepare('SELECT chef_commission_id, cadre_dppg_id, cadre_daj_id FROM commissions WHERE dossier_id = ?');
+    $stmt->execute([$huitaine['dossier_id']]);
+    if ($c = $stmt->fetch(PDO::FETCH_NUM)) {
+        $ids = array_merge($ids, array_map('intval', $c));
+    }
+    return array_values(array_unique(array_filter($ids)));
+}
+
+/** Notification in-app (cloche) aux personnes concernées par une huitaine. */
+function huitaineNotifier(array $huitaine, $titre, $message, $type) {
+    global $pdo;
+    try {
+        $stmt = $pdo->prepare("INSERT INTO notifications (user_id, type, titre, message, dossier_id, lue, date_creation)
+                               VALUES (?, ?, ?, ?, ?, 0, NOW())");
+        foreach (huitaineDestinataires($huitaine) as $uid) {
+            $stmt->execute([$uid, $type, $titre, $message, $huitaine['dossier_id']]);
+        }
+    } catch (Exception $e) {
+        error_log('Notification huitaine non créée : ' . $e->getMessage());
+    }
 }
 
 /**
@@ -402,7 +517,8 @@ function creerAlerteEmail($huitaine_id, $type_alerte, $email, $huitaine) {
         'jours_restants' => max(0, $jours_restants), // Ne pas afficher de négatif
         'date_limite' => date('d/m/Y à H:i', strtotime($huitaine['date_limite'])),
         'motif_huitaine' => $huitaine['description'] ?? 'Régularisation nécessaire',
-        'url_dossier' => url('modules/huitaine/view.php?id=' . $huitaine_id)
+        // Le demandeur n'a pas de compte : lien vers le suivi public de son dossier
+        'url_dossier' => url('modules/registre_public/suivi.php?numero=' . rawurlencode($huitaine['numero']))
     ]);
 
     // Envoyer l'email réellement
@@ -426,6 +542,18 @@ function creerNotificationInApp($huitaine_id, $type_alerte, $user_id) {
             VALUES (?, ?, ?, 'in_app')";
     $stmt = $pdo->prepare($sql);
     $stmt->execute([$huitaine_id, $type_alerte, $user_id]);
+
+    // Visible dans la cloche des notifications (la table alertes_huitaine n'est qu'un journal)
+    $stmt = $pdo->prepare('SELECT h.*, d.numero FROM huitaine h JOIN dossiers d ON d.id = h.dossier_id WHERE h.id = ?');
+    $stmt->execute([$huitaine_id]);
+    if ($huitaine = $stmt->fetch(PDO::FETCH_ASSOC)) {
+        $libelles = ['j-2' => 'plus que 2 jours', 'j-1' => 'plus qu\'1 jour', 'j' => 'dernier jour'];
+        huitaineNotifier($huitaine,
+            'Huitaine : ' . ($libelles[$type_alerte] ?? $type_alerte) . ' — ' . $huitaine['numero'],
+            'Le délai de régularisation du dossier ' . $huitaine['numero'] . ' expire le '
+            . date('d/m/Y à H:i', strtotime($huitaine['date_limite'])) . '. Sans régularisation, le dossier sera rejeté automatiquement.',
+            'huitaine_alerte');
+    }
 }
 
 /**

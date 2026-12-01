@@ -526,8 +526,10 @@ function executerTransition($code, $dossier_id, $user_id, $role, $motif = '') {
         return ['ok' => false, 'message' => $message, 'ancien' => null, 'nouveau' => null];
     }
 
-    // Une notification qui échoue ne doit jamais annuler l'action métier
-    wfNotifier($t, $dossier, $nouveau, (int) $user_id, $motif);
+    // Une notification qui échoue ne doit jamais annuler l'action métier.
+    // Action du système (ex. rejet de huitaine) : elle est attribuée à un utilisateur pour l'historique,
+    // mais celui-ci n'en est pas l'auteur et doit donc aussi être prévenu.
+    wfNotifier($t, $dossier, $nouveau, $role === 'systeme' ? 0 : (int) $user_id, $motif);
 
     return ['ok' => true, 'message' => $t['libelle'] . ' : enregistré.', 'ancien' => $ancien, 'nouveau' => $nouveau];
 }
