@@ -3,7 +3,7 @@
 require_once '../../includes/auth.php';
 require_once '../../config/database.php';
 
-requireLogin();
+requireRole('admin'); // page de diagnostic : administrateur uniquement
 
 echo "<h1>Test de la base de données - Module Import Historique</h1>";
 echo "<hr>";

@@ -277,15 +277,15 @@ Après installation, ces comptes sont disponibles:
 
 - **[Guide utilisateur complet](docs/GUIDE_UTILISATEUR_COMPLET.md)** - 70+ pages exhaustives
 - **[Guide rapide par rôle](docs/GUIDE_RAPIDE_PAR_ROLE.md)** - Cartes de référence
-- **[Guide système huitaine](GUIDE_HUITAINE.md)** - Détails délais
-- **[Guide cartographie](GUIDE_TEST_CARTOGRAPHIE.md)** - Fonctionnalités géo
-- **[Guide UX/UI](GUIDE_UX_UI.md)** - Design et ergonomie
+- **[Guide système huitaine](docs/archives/GUIDE_HUITAINE.md)** - Détails délais
+- **[Guide cartographie](docs/archives/GUIDE_TEST_CARTOGRAPHIE.md)** - Fonctionnalités géo
+- **[Guide UX/UI](docs/archives/GUIDE_UX_UI.md)** - Design et ergonomie
 
 ### Guides techniques
 
-- **[Guide démarrage rapide](DEMARRAGE_RAPIDE.md)** - Installation express
-- **[Guide installation complète](INSTALLATION_COMPLETE.md)** - Déploiement production
-- **[Phase 4 - Finalisation](PHASE_4_FINALISATION_COMPLETE.md)** - Détails implémentation
+- **[Guide démarrage rapide](docs/archives/DEMARRAGE_RAPIDE.md)** - Installation express
+- **[Guide installation complète](docs/archives/INSTALLATION_COMPLETE.md)** - Déploiement production
+- **[Phase 4 - Finalisation](docs/archives/PHASE_4_FINALISATION_COMPLETE.md)** - Détails implémentation
 - **[CLAUDE.md](CLAUDE.md)** - Instructions développement
 
 ### Documentation API

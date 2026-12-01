@@ -3,7 +3,7 @@
 require_once '../../includes/auth.php';
 require_once 'functions.php';
 
-requireLogin();
+requireRole('admin'); // page de diagnostic : administrateur uniquement
 
 $pageTitle = "Test de validation CSV";
 include '../../includes/header.php';

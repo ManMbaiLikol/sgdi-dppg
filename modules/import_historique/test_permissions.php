@@ -3,7 +3,7 @@
 require_once '../../includes/auth.php';
 require_once 'functions.php';
 
-requireLogin();
+requireRole('admin'); // page de diagnostic : administrateur uniquement
 
 echo "<h1>Test des permissions - Module Import Historique</h1>";
 echo "<hr>";

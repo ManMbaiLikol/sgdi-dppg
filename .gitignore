@@ -89,3 +89,6 @@ sync/backups/*.dump
 
 # Fichiers temporaires des sessions Claude Code
 tmpclaude-*
+
+# Identifiants : jamais dans le dépôt (il est public)
+Comptes de D*monstration.txt
