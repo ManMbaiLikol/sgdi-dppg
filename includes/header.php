@@ -8,6 +8,9 @@ if (isLoggedIn() && file_exists(__DIR__ . '/../includes/huitaine_functions.php')
     // Alertes J-2 / J-1 / J et rejet des huitaines expirées : au plus une fois par quart d'heure,
     // sans tâche planifiée (indispensable en production, où aucun cron ne tourne)
     huitaineTraitementPeriodique();
+    // Relances des dossiers qui dépassent le délai de leur étape : au plus toutes les 6 heures
+    require_once __DIR__ . '/relances.php';
+    relancesTraitementPeriodique();
 }
 
 /**
@@ -35,6 +38,11 @@ function sgdiNavigation() {
     $avis_non_lus = $compter('SELECT COUNT(*) FROM avis_destinataires WHERE lu_le IS NULL AND user_id = ' . (int) ($_SESSION['user_id'] ?? 0));
     if (in_array($role, ['cadre_dppg', 'cadre_daj', 'chef_commission', 'chef_service', 'sous_directeur', 'directeur', 'cabinet'], true) || $avis_non_lus > 0) {
         $principal[] = ['fa-comments', 'Mes avis', 'modules/dossiers/avis.php', $avis_non_lus];
+    }
+    // Suivi des délais par la hiérarchie
+    if (in_array($role, ['chef_service', 'sous_directeur', 'directeur', 'admin'], true) && function_exists('relancesNombreEnRetard')) {
+        $en_retard = relancesNombreEnRetard();
+        $principal[] = ['fa-clock', 'Dossiers en retard', 'modules/dossiers/retards.php', $en_retard, $en_retard > 0];
     }
     $sections = [['Principal', $principal]];
 

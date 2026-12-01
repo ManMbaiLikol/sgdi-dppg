@@ -521,6 +521,20 @@ function wfMajuscule($texte) {
     return mb_strtoupper(mb_substr($texte, 0, 1)) . mb_substr($texte, 1);
 }
 
+/**
+ * Nombre de jours entiers écoulés depuis une date de la base. Calculé par MySQL :
+ * PHP et MySQL peuvent ne pas être sur le même fuseau horaire.
+ */
+function wfJoursDepuis($date) {
+    global $pdo;
+    if (!$date) {
+        return null;
+    }
+    $stmt = $pdo->prepare('SELECT TIMESTAMPDIFF(DAY, ?, NOW())');
+    $stmt->execute([$date]);
+    return max(0, (int) $stmt->fetchColumn());
+}
+
 /** Date depuis laquelle le dossier est à son statut actuel (dernier changement tracé), ou null. */
 function wfDepuisQuand(array $dossier) {
     global $pdo;

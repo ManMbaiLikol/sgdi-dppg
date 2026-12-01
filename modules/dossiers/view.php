@@ -8,6 +8,7 @@ require_once '../fiche_inspection/functions.php';
 require_once '../../includes/reprise_functions.php';
 require_once '../../includes/avis.php';
 require_once '../../includes/workflow.php';
+require_once '../../includes/relances.php';
 
 requireLogin();
 
@@ -616,7 +617,7 @@ require_once '../../includes/header.php';
                     $statuts_clos = ['autorise', 'rejete', 'historique_autorise', 'repris', 'ferme', 'suspendu'];
                     $instruction_close = in_array($dossier['statut'], $statuts_clos, true);
                     $depuis = $instruction_close ? null : wfDepuisQuand($dossier_wf);
-                    $jours = $depuis ? (int) floor((time() - strtotime($depuis)) / 86400) : null;
+                    $jours = wfJoursDepuis($depuis); // calculé par MySQL (fuseau horaire de la base)
                     // Actions de l'utilisateur, regroupées par page (viser / renvoyer se font au même endroit)
                     $groupes = [];
                     foreach ($wf_actions as $code => $a) {
@@ -654,6 +655,12 @@ require_once '../../includes/header.php';
                                     Depuis le <?php echo date('d/m/Y', strtotime($depuis)); ?>
                                     (<?php echo $jours === 0 ? 'aujourd\'hui' : ($jours === 1 ? '1 jour' : $jours . ' jours'); ?>)
                                 </span>
+                                <?php if ($retard = wfRetard($dossier_wf)): ?>
+                                <span class="badge <?php echo $retard['jours'] >= 2 * $retard['delai'] ? 'bg-danger' : 'bg-warning text-dark'; ?> mt-1">
+                                    <i class="fas fa-clock me-1" aria-hidden="true"></i>En retard de <?php echo (int) $retard['retard']; ?> j
+                                    (délai indicatif : <?php echo (int) $retard['delai']; ?> j)
+                                </span>
+                                <?php endif; ?>
                                 <?php endif; ?>
                             </p>
 
