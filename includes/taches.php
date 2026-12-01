@@ -40,8 +40,8 @@ function getTachesAFaire($role, $user_id) {
             $ajouter('Huitaines à surveiller', 'Relancer les demandeurs avant le rejet automatique',
                 tacheCompter("SELECT COUNT(*) FROM huitaine WHERE statut = 'en_cours' AND date_limite <= DATE_ADD(NOW(), INTERVAL 2 DAY)"),
                 'fa-hourglass-half', 'danger', url('modules/huitaine/list.php?urgents=1'), 'Échéance ≤ 2 jours');
-            $ajouter('Apposer le visa Chef de Service (1/3)', 'Dossiers inspectés · étape 9 sur 11',
-                tacheCompter("SELECT COUNT(*) FROM dossiers WHERE statut = 'inspecte'"),
+            $ajouter('Apposer le visa Chef de Service (1/3)', 'Dossiers validés par la commission · étape 9 sur 11',
+                tacheCompter("SELECT COUNT(*) FROM dossiers WHERE statut = 'validation_commission'"),
                 'fa-stamp', 'visa', url('modules/dossiers/viser_inspections.php'));
             $ajouter('Constituer la commission', '3 membres obligatoires : cadre DPPG, cadre DAJ, chef de commission',
                 tacheCompter("SELECT COUNT(*) FROM dossiers d WHERE d.statut IN ('brouillon', 'cree', 'en_cours', 'note_transmise', 'paye')
@@ -98,16 +98,7 @@ function getTachesAFaire($role, $user_id) {
             break;
 
         case 'chef_commission':
-            $ajouter('Valider les rapports d\'inspection', 'Dossiers inspectés de vos commissions, en attente de votre validation',
-                tacheCompter("SELECT COUNT(*) FROM dossiers d JOIN commissions c ON c.dossier_id = d.id
-                              LEFT JOIN inspections i ON i.dossier_id = d.id
-                              WHERE c.chef_commission_id = ? AND d.statut = 'inspecte'
-                              AND (i.valide_par_chef_commission IS NULL OR i.valide_par_chef_commission = 0)", [$user_id]),
-                'fa-check-double', 'instruction', url('modules/chef_commission/list.php?statut=inspecte'));
-            $ajouter('Dossiers en cours d\'instruction', 'Analyse juridique et inspection à suivre',
-                tacheCompter("SELECT COUNT(*) FROM dossiers d JOIN commissions c ON c.dossier_id = d.id
-                              WHERE c.chef_commission_id = ? AND d.statut IN ('paye', 'analyse_daj')", [$user_id]),
-                'fa-users', 'preparation', url('modules/chef_commission/list.php'));
+            // Tâches de président de commission : ajoutées plus bas, pour tous les rôles
             break;
 
         case 'sous_directeur':
@@ -147,6 +138,19 @@ function getTachesAFaire($role, $user_id) {
                 tacheCompter("SELECT COUNT(*) FROM dossiers WHERE coordonnees_gps IS NULL OR coordonnees_gps = ''"),
                 'fa-location-crosshairs', 'paiement', url('modules/admin_gps/rapprochement.php'));
             break;
+    }
+
+    // Président d'une commission, quel que soit le rôle de compte (Sous-Directeur, Chef de Service…)
+    $preside = tacheCompter("SELECT COUNT(*) FROM commissions WHERE chef_commission_id = ?", [$user_id]);
+    if ($role === 'chef_commission' || $preside > 0) {
+        $ajouter('Valider les rapports d\'inspection', 'Dossiers inspectés des commissions que vous présidez · étape 8 sur 11',
+            tacheCompter("SELECT COUNT(*) FROM dossiers d JOIN commissions c ON c.dossier_id = d.id
+                          WHERE c.chef_commission_id = ? AND d.statut = 'inspecte'", [$user_id]),
+            'fa-check-double', 'instruction', url('modules/chef_commission/list.php?statut=inspecte'));
+        $ajouter('Dossiers en cours d\'instruction', 'Analyse juridique et inspection à suivre',
+            tacheCompter("SELECT COUNT(*) FROM dossiers d JOIN commissions c ON c.dossier_id = d.id
+                          WHERE c.chef_commission_id = ? AND d.statut IN ('paye', 'analyse_daj')", [$user_id]),
+            'fa-users', 'preparation', url('modules/chef_commission/list.php'));
     }
 
     // Avis reçus d'autres intervenants, à lire (toutes fonctions)

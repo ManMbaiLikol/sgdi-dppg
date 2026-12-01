@@ -292,7 +292,7 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && isset($_POST['save_fiche'])) {
                 throw new Exception("La fiche ne peut pas être validée car elle est incomplète : " . $erreurs_html);
             }
 
-            $_SESSION['success'] = $resultat['message'] . " Le chef de commission a été notifié.";
+            $_SESSION['success'] = $resultat['message'];
         } else {
             $_SESSION['success'] = "Fiche d'inspection enregistrée avec succès";
         }

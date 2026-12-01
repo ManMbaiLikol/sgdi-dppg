@@ -249,9 +249,9 @@ function notifierDecisionMinisterielle($dossier_id, $decision, $numero_arrete) {
 function getVisaPageForRole($role) {
     $pages = [
         'chef_service' => 'modules/dossiers/viser_inspections.php',
-        'sous_directeur' => 'modules/dossiers/viser_sous_directeur.php',
-        'directeur' => 'modules/dossiers/viser_directeur.php',
-        'ministre' => 'modules/dossiers/decision_ministre.php',
+        'sous_directeur' => 'modules/sous_directeur/liste_a_viser.php',
+        'directeur' => 'modules/directeur/dashboard.php',
+        'ministre' => 'modules/ministre/dashboard.php',
         'cabinet' => 'modules/ministre/dashboard.php'
     ];
 

@@ -2,6 +2,7 @@
 // Page d'inspection pour cadre DPPG - SGDI MVP
 require_once '../../includes/auth.php';
 require_once 'functions.php';
+require_once '../../includes/workflow.php';
 
 requireRole('cadre_dppg');
 
@@ -192,9 +193,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         }
 
                         if ($result) {
-                            // Changer le statut du dossier vers "inspecte"
-                            changerStatutDossier($dossier_id, 'inspecte', $_SESSION['user_id'],
-                                              'Inspection terminée avec upload des documents requis', false);
+                            // Statut « inspecté », historique et notification du chef de commission :
+                            // moteur du circuit (réservé à l'inspecteur de la commission du dossier)
+                            $r = executerTransition('soumettre_inspection', $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'],
+                                                    'Inspection terminée avec les documents requis');
+                            if (!$r['ok']) {
+                                throw new Exception($r['message']);
+                            }
 
                             $pdo->commit();
                             redirect(url('modules/dossiers/view.php?id=' . $dossier_id),
@@ -204,8 +209,10 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                         }
 
                     } catch (Exception $e) {
-                        $pdo->rollback();
-                        $errors[] = 'Erreur: ' . $e->getMessage();
+                        if ($pdo->inTransaction()) {
+                            $pdo->rollback();
+                        }
+                        $errors[] = $e->getMessage();
                     }
                 }
             }

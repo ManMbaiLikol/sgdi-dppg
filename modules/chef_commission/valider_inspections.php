@@ -2,13 +2,10 @@
 require_once '../../includes/auth.php';
 require_once 'functions.php';
 
-requireLogin();
+require_once '../../includes/workflow.php';
 
-// Vérifier que l'utilisateur est un chef de commission
-if ($_SESSION['user_role'] !== 'chef_commission') {
-    $_SESSION['error'] = "Accès réservé aux chefs de commission";
-    redirect(url('dashboard.php'));
-}
+// Chef de commission : rôle de compte OU président d'une commission (la liste ne montre que ses dossiers)
+exigerChefDeCommission();
 
 // Récupérer les inspections à valider
 $inspections = getInspectionsAValider($_SESSION['user_id']);

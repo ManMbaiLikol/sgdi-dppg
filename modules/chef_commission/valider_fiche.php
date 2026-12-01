@@ -3,27 +3,23 @@ require_once '../../includes/auth.php';
 require_once 'functions.php';
 require_once '../fiche_inspection/functions.php';
 
-requireLogin();
+require_once '../../includes/workflow.php';
 
-// Vérifier que l'utilisateur est un chef de commission
-if ($_SESSION['user_role'] !== 'chef_commission') {
-    $_SESSION['error'] = "Accès réservé aux chefs de commission";
-    redirect(url('dashboard.php'));
-}
+// Chef de commission : rôle de compte OU président de la commission (vérifié plus bas sur ce dossier)
+exigerChefDeCommission();
 
 $fiche_id = $_GET['fiche_id'] ?? null;
 
+// Les messages passent par redirect() : seuls les messages « flash » sont affichés par l'en-tête
 if (!$fiche_id) {
-    $_SESSION['error'] = "Fiche non spécifiée";
-    redirect(url('modules/chef_commission/valider_inspections.php'));
+    redirect(url('modules/chef_commission/valider_inspections.php'), 'Fiche non spécifiée.', 'error');
 }
 
 // Récupérer la fiche
 $fiche = getFicheInspectionById($fiche_id);
 
 if (!$fiche) {
-    $_SESSION['error'] = "Fiche introuvable";
-    redirect(url('modules/chef_commission/valider_inspections.php'));
+    redirect(url('modules/chef_commission/valider_inspections.php'), 'Fiche introuvable.', 'error');
 }
 
 // Vérifier que le chef de commission est bien assigné
@@ -33,41 +29,48 @@ $stmt->execute([$fiche['dossier_id'], $_SESSION['user_id']]);
 $commission = $stmt->fetch();
 
 if (!$commission) {
-    $_SESSION['error'] = "Vous n'êtes pas autorisé à valider cette inspection";
-    redirect(url('modules/chef_commission/valider_inspections.php'));
+    redirect(url('modules/chef_commission/valider_inspections.php'), 'Vous ne présidez pas la commission de ce dossier.', 'error');
 }
 
 // Traitement approbation/rejet
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
-    // Vérifier le token CSRF avec hash_equals() pour éviter les attaques par timing
+    $page_fiche = url("modules/chef_commission/valider_fiche.php?fiche_id=" . (int) $fiche_id);
     if (!verifyCSRFToken($_POST['csrf_token'] ?? '')) {
-        $_SESSION['error'] = "Token de sécurité invalide";
-        redirect(url("modules/chef_commission/valider_fiche.php?fiche_id=$fiche_id"));
+        redirect($page_fiche, 'Le formulaire a expiré, veuillez réessayer.', 'error');
     }
 
+    // Réutilise une transaction déjà ouverte (même règle que le moteur du circuit)
+    $transaction_locale = !$pdo->inTransaction();
     try {
-        $pdo->beginTransaction();
-
-        if (isset($_POST['approuver'])) {
-            $commentaires = $_POST['commentaires'] ?? '';
-            approuverInspection($fiche_id, $_SESSION['user_id'], $commentaires);
-            $_SESSION['success'] = "Inspection approuvée avec succès. Le dossier passe au circuit de visa.";
-        } elseif (isset($_POST['rejeter'])) {
-            $motif = trim($_POST['motif'] ?? '');
-            if (empty($motif)) {
-                throw new Exception("Le motif de rejet est obligatoire");
-            }
-            rejeterInspection($fiche_id, $_SESSION['user_id'], $motif);
-            $_SESSION['success'] = "Inspection rejetée. L'inspecteur a été notifié et peut corriger la fiche.";
+        if ($transaction_locale) {
+            $pdo->beginTransaction();
         }
 
-        $pdo->commit();
-        redirect(url('modules/chef_commission/valider_inspections.php'));
+        if (isset($_POST['approuver'])) {
+            approuverInspection($fiche_id, $_SESSION['user_id'], $_POST['commentaires'] ?? '');
+            $message = 'Inspection approuvée. Le dossier est transmis au Chef de Service pour visa.';
+        } elseif (isset($_POST['rejeter'])) {
+            $motif = trim($_POST['motif'] ?? '');
+            if ($motif === '') {
+                throw new Exception('Le motif du renvoi est obligatoire.');
+            }
+            rejeterInspection($fiche_id, $_SESSION['user_id'], $motif);
+            $message = 'Fiche renvoyée à l\'inspecteur, qui a été prévenu et peut la corriger.';
+        } else {
+            throw new Exception('Action inconnue.');
+        }
+
+        if ($transaction_locale) {
+            $pdo->commit();
+        }
+        redirect(url('modules/chef_commission/valider_inspections.php'), $message, 'success');
 
     } catch (Exception $e) {
-        $pdo->rollBack();
-        $_SESSION['error'] = $e->getMessage();
+        if ($transaction_locale && $pdo->inTransaction()) {
+            $pdo->rollBack();
+        }
         error_log("Erreur validation chef commission: " . $e->getMessage());
+        redirect($page_fiche, $e->getMessage(), 'error');
     }
 }
 
@@ -321,6 +324,27 @@ include '../../includes/header.php';
         </div>
     </div>
 
+    <?php
+    // Ce que le moteur du circuit permet maintenant sur ce dossier
+    $stmt_d = $pdo->prepare('SELECT * FROM dossiers WHERE id = ?');
+    $stmt_d->execute([$fiche['dossier_id']]);
+    $dossier_courant = $stmt_d->fetch(PDO::FETCH_ASSOC);
+    $controle_valider = peutExecuterTransition('valider_inspection', $dossier_courant, $_SESSION['user_id'], $_SESSION['user_role']);
+    $controle_renvoyer = peutExecuterTransition('renvoyer_inspection', $dossier_courant, $_SESSION['user_id'], $_SESSION['user_role']);
+    ?>
+    <?php if ($controle_valider !== true && $controle_renvoyer !== true): ?>
+    <div class="alert alert-info">
+        <i class="fas fa-info-circle"></i>
+        Aucune décision n'est attendue de vous sur ce dossier : <?php echo htmlspecialchars($controle_renvoyer); ?>
+    </div>
+    <?php else: ?>
+    <?php if ($controle_valider !== true): ?>
+    <div class="alert alert-warning">
+        <i class="fas fa-triangle-exclamation"></i>
+        <strong>Approbation impossible pour l'instant :</strong> <?php echo htmlspecialchars($controle_valider); ?>
+        Vous pouvez en revanche renvoyer la fiche à l'inspecteur.
+    </div>
+    <?php endif; ?>
     <!-- Formulaire de décision -->
     <div class="card border-warning">
         <div class="card-header bg-warning text-white">
@@ -353,7 +377,7 @@ include '../../includes/header.php';
                         <button type="button" class="btn btn-danger me-2" id="btnRejeter">
                             <i class="fas fa-times-circle"></i> Rejeter l'inspection
                         </button>
-                        <button type="button" class="btn btn-success" id="btnApprouver">
+                        <button type="button" class="btn btn-success" id="btnApprouver"<?php echo $controle_valider !== true ? ' disabled' : ''; ?>>
                             <i class="fas fa-check-circle"></i> Approuver l'inspection
                         </button>
                     </div>
@@ -361,6 +385,7 @@ include '../../includes/header.php';
             </form>
         </div>
     </div>
+    <?php endif; ?>
 </div>
 
 <script>
@@ -369,6 +394,7 @@ document.addEventListener('DOMContentLoaded', function() {
     const btnRejeter = document.getElementById('btnRejeter');
     const motifDiv = document.getElementById('motifRejetDiv');
     const form = document.getElementById('decisionForm');
+    if (!form) return; // aucune décision attendue sur ce dossier
 
     btnApprouver.addEventListener('click', function() {
         if (confirm('Êtes-vous sûr de vouloir APPROUVER cette inspection ? Le dossier passera au circuit de visa.')) {

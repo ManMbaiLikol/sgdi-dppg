@@ -3,7 +3,8 @@
 require_once '../../includes/auth.php';
 require_once '../dossiers/functions.php';
 
-requireRole('chef_commission');
+require_once __DIR__ . '/../../includes/workflow.php';
+exigerChefDeCommission();
 
 $dossier_id = intval($_GET['id'] ?? 0);
 $user_id = $_SESSION['user_id'];
@@ -42,6 +43,15 @@ $dossier = $stmt->fetch();
 
 if (!$dossier) {
     redirect(url('modules/chef_commission/dashboard.php'), 'Dossier introuvable ou vous n\'êtes pas le chef de commission', 'error');
+}
+
+// Inspection faite par fiche (sans rapport dans « inspections ») : la validation se fait sur la fiche
+if (!$dossier['inspection_id']) {
+    $stmt = $pdo->prepare("SELECT id FROM fiches_inspection WHERE dossier_id = ? ORDER BY id DESC LIMIT 1");
+    $stmt->execute([$dossier_id]);
+    if ($fiche_id = $stmt->fetchColumn()) {
+        redirect(url('modules/chef_commission/valider_fiche.php?fiche_id=' . (int) $fiche_id));
+    }
 }
 
 // Vérifier que le dossier est au statut "inspecté" et que l'inspection existe
@@ -87,27 +97,15 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $stmt = $pdo->prepare($sql);
                     $stmt->execute([$user_id, $observations, $dossier['inspection_id']]);
 
-                    // Changer le statut du dossier
-                    $sql = "UPDATE dossiers SET statut = ? WHERE id = ?";
-                    $stmt = $pdo->prepare($sql);
-                    $stmt->execute(['validation_commission', $dossier_id]);
-
-                    // Ajouter à l'historique
-                    addHistoriqueDossier($dossier_id, $user_id, 'validation_inspection_chef_commission',
-                                       'Inspection validée par le Chef de Commission',
-                                       'inspecte', 'validation_commission');
-
-                    // Créer notification pour le directeur
-                    $sql = "INSERT INTO notifications (user_id, type, titre, message, dossier_id)
-                            SELECT id, 'validation_inspection', 'Inspection validée par le Chef de Commission',
-                                   CONCAT('Le dossier ', ?, ' a été validé par le Chef de Commission et attend votre validation finale.'), ?
-                            FROM users WHERE role = 'directeur'";
-                    $stmt = $pdo->prepare($sql);
-                    $stmt->execute([$dossier['numero'], $dossier_id]);
+                    // Statut, historique et notification du Chef de Service : moteur du circuit
+                    $r = executerTransition('valider_inspection', $dossier_id, $user_id, $_SESSION['user_role'], $observations);
+                    if (!$r['ok']) {
+                        throw new Exception($r['message']);
+                    }
 
                     $pdo->commit();
                     redirect(url('modules/chef_commission/dashboard.php'),
-                             'Inspection validée avec succès. Le dossier a été transmis au directeur.', 'success');
+                             'Inspection validée. Le dossier est transmis au Chef de Service pour visa.', 'success');
                 } else {
                     // Rejeter et renvoyer au cadre DPPG
                     $sql = "UPDATE inspections SET
@@ -117,22 +115,11 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                     $stmt = $pdo->prepare($sql);
                     $stmt->execute([$observations, $dossier['inspection_id']]);
 
-                    // Remettre le statut à analyse_daj pour refaire l'inspection
-                    $sql = "UPDATE dossiers SET statut = ? WHERE id = ?";
-                    $stmt = $pdo->prepare($sql);
-                    $stmt->execute(['analyse_daj', $dossier_id]);
-
-                    // Ajouter à l'historique
-                    addHistoriqueDossier($dossier_id, $user_id, 'rejet_inspection_chef_commission',
-                                       'Inspection rejetée par le Chef de Commission - À refaire',
-                                       'inspecte', 'analyse_daj');
-
-                    // Créer notification pour le cadre DPPG
-                    $sql = "INSERT INTO notifications (user_id, type, titre, message, dossier_id)
-                            VALUES (?, 'rejet_inspection', 'Inspection à refaire',
-                                   CONCAT('Le Chef de Commission a rejeté votre inspection pour le dossier ', ?. '. Observations: ', ?), ?)";
-                    $stmt = $pdo->prepare($sql);
-                    $stmt->execute([$dossier['cadre_dppg_id'], $dossier['numero'], $observations, $dossier_id]);
+                    // Renvoi à l'inspecteur : moteur du circuit (motif obligatoire, statut de retour, notification)
+                    $r = executerTransition('renvoyer_inspection', $dossier_id, $user_id, $_SESSION['user_role'], $observations);
+                    if (!$r['ok']) {
+                        throw new Exception($r['message']);
+                    }
 
                     $pdo->commit();
                     redirect(url('modules/chef_commission/dashboard.php'),

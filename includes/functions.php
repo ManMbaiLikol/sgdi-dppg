@@ -262,6 +262,16 @@ function getFlashMessage() {
         unset($_SESSION['flash_message'], $_SESSION['flash_type']);
         return ['message' => $message, 'type' => $type];
     }
+    // Anciennes clés encore écrites par quelques pages (fiche d'inspection…) : sans cela,
+    // leurs messages n'étaient jamais affichés. Le HTML éventuel est ramené à du texte.
+    foreach (['error' => 'error', 'success' => 'success'] as $cle => $type) {
+        if (!empty($_SESSION[$cle]) && is_string($_SESSION[$cle])) {
+            $texte = preg_replace('#</li>\s*#i', ' ; ', $_SESSION[$cle]);
+            $texte = trim(preg_replace('/\s+/', ' ', strip_tags($texte)), " ;");
+            unset($_SESSION['error'], $_SESSION['success']);
+            return ['message' => $texte, 'type' => $type];
+        }
+    }
     return null;
 }
 

@@ -73,10 +73,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
 
         if (empty($errors) && !empty($data)) {
             if (mettreAJourNoteFrais($note_id, $data)) {
-                // Si le statut est "annulée", rejeter le dossier associé
+                // Note annulée : le dossier n'est PAS rejeté (seul le Ministre rejette un dossier).
+                // Il redevient éligible à une nouvelle note de frais ; l'annulation est tracée.
                 if (isset($data['statut']) && $data['statut'] === 'annulee') {
-                    require_once '../dossiers/functions.php';
-                    changerStatutDossier($note['dossier_id'], 'rejete', $_SESSION['user_id'], 'Dossier rejeté suite à l\'annulation de la note de frais');
+                    addHistoriqueDossier($note['dossier_id'], $_SESSION['user_id'], 'note_frais_annulee',
+                        'Note de frais annulée : une nouvelle note doit être émise avant le paiement');
+                    redirect(url('modules/notes_frais/view.php?id=' . $note_id),
+                        'Note de frais annulée. Vous pouvez émettre une nouvelle note pour ce dossier.', 'success');
                 }
                 redirect(url('modules/notes_frais/view.php?id=' . $note_id), 'Note de frais modifiée avec succès', 'success');
             } else {

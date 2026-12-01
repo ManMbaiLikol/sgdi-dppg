@@ -362,6 +362,23 @@ function wfStatutCible(array $transition, array $dossier) {
     return is_string($vers) && !function_exists($vers) ? $vers : call_user_func($vers, $dossier);
 }
 
+/** L'utilisateur préside-t-il au moins une commission (quel que soit son rôle de compte) ? */
+function wfPresideUneCommission($user_id) {
+    return wfExiste('SELECT 1 FROM commissions WHERE chef_commission_id = ? LIMIT 1', [(int) $user_id]);
+}
+
+/**
+ * Garde d'entrée de l'espace « chef de commission » : rôle chef_commission OU président
+ * d'au moins une commission (Sous-Directeur, Chef de Service, Billeteur désignés).
+ * Chaque page filtre ensuite sur les seuls dossiers que l'utilisateur préside.
+ */
+function exigerChefDeCommission() {
+    requireLogin();
+    if (($_SESSION['user_role'] ?? '') !== 'chef_commission' && !wfPresideUneCommission($_SESSION['user_id'])) {
+        redirect(url('dashboard.php'), 'Espace réservé aux chefs de commission.', 'error');
+    }
+}
+
 /* -------------------------------------------------------------------------
  * API publique
  * ------------------------------------------------------------------------- */

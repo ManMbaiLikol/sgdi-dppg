@@ -131,7 +131,7 @@ function getNoteFreaisById($id) {
     return $stmt->fetch();
 }
 
-// Obtenir la note de frais d'un dossier
+// Obtenir la note de frais en vigueur d'un dossier (une note annulée n'en tient plus lieu)
 function getNoteFreaisParDossier($dossier_id) {
     global $pdo;
 
@@ -142,7 +142,7 @@ function getNoteFreaisParDossier($dossier_id) {
                 FROM notes_frais nf
                 JOIN dossiers d ON nf.dossier_id = d.id
                 JOIN users u ON nf.user_id = u.id
-                WHERE nf.dossier_id = ?
+                WHERE nf.dossier_id = ? AND nf.statut <> 'annulee'
                 ORDER BY nf.date_creation DESC
                 LIMIT 1";
 
@@ -239,10 +239,10 @@ function getDossiersEligiblesNoteFrais() {
     global $pdo;
 
     try {
-        // Dossiers qui n'ont pas encore de note de frais (commission pas obligatoire)
+        // Dossiers sans note de frais en vigueur (une note annulée peut être remplacée)
         $sql = "SELECT d.id, d.numero, d.nom_demandeur, d.type_infrastructure, d.region, d.ville
                 FROM dossiers d
-                LEFT JOIN notes_frais nf ON d.id = nf.dossier_id
+                LEFT JOIN notes_frais nf ON d.id = nf.dossier_id AND nf.statut <> 'annulee'
                 WHERE nf.id IS NULL
                 AND d.statut IN ('brouillon', 'en_cours')
                 ORDER BY d.date_creation DESC";

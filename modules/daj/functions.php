@@ -26,11 +26,44 @@ function getAnalyseDAJ($dossier_id) {
 /**
  * Enregistrer ou mettre à jour une analyse DAJ
  */
+/** Statuts pendant lesquels le cadre DAJ de la commission peut saisir ou corriger son analyse. */
+const DAJ_STATUTS_ANALYSE = ['paye', 'analyse_daj', 'inspecte'];
+
+/**
+ * Enregistre l'analyse juridique et fait avancer le dossier si elle est transmise.
+ *
+ * - Réservé au cadre DAJ de la commission du dossier, après paiement.
+ * - Analyse transmise sur un dossier « payé » : passage à « analysé » (moteur du circuit,
+ *   l'inspecteur et le chef de commission sont prévenus).
+ * - Analyse transmise alors que l'inspection est déjà faite (travail en parallèle) : le dossier
+ *   reste « inspecté » ; le chef de commission est prévenu qu'il peut maintenant valider.
+ *
+ * @return array ['ok' => bool, 'message' => string]
+ */
 function enregistrerAnalyseDAJ($dossier_id, $daj_user_id, $statut_analyse, $observations, $documents_manquants, $recommandations) {
     global $pdo;
+    require_once __DIR__ . '/../../includes/workflow.php';
 
+    $statuts_valides = ['en_cours', 'conforme', 'non_conforme', 'conforme_avec_reserves'];
+    if (!in_array($statut_analyse, $statuts_valides, true)) {
+        return ['ok' => false, 'message' => 'Conclusion de l\'analyse invalide.'];
+    }
+    if (!wfEstIntervenant('commission:daj', (int) $dossier_id, $daj_user_id, $_SESSION['user_role'] ?? '')) {
+        return ['ok' => false, 'message' => 'Seul le cadre DAJ de la commission de ce dossier peut en faire l\'analyse.'];
+    }
+
+    $transaction_locale = !$pdo->inTransaction();
     try {
-        $pdo->beginTransaction();
+        if ($transaction_locale) {
+            $pdo->beginTransaction();
+        }
+
+        $stmt = $pdo->prepare('SELECT * FROM dossiers WHERE id = ? FOR UPDATE');
+        $stmt->execute([$dossier_id]);
+        $dossier = $stmt->fetch(PDO::FETCH_ASSOC);
+        if (!$dossier || !in_array($dossier['statut'], DAJ_STATUTS_ANALYSE, true)) {
+            throw new RuntimeException('Le dossier est au statut « ' . getStatutLabel($dossier['statut'] ?? '') . ' » : l\'analyse juridique se fait après le paiement et avant la validation de la commission.');
+        }
 
         // Vérifier s'il existe déjà une analyse
         $analyse_existante = getAnalyseDAJ($dossier_id);
@@ -73,17 +106,43 @@ function enregistrerAnalyseDAJ($dossier_id, $daj_user_id, $statut_analyse, $obse
             ]);
         }
 
-        // Ajouter une entrée dans l'historique
-        addHistoriqueDossier($dossier_id, $daj_user_id, 'analyse_daj',
-            "Analyse DAJ: " . ucfirst(str_replace('_', ' ', $statut_analyse)));
+        $conclusion = ucfirst(str_replace('_', ' ', $statut_analyse));
+        $message = 'Analyse enregistrée (en cours). Elle sera transmise quand vous choisirez une conclusion.';
 
-        $pdo->commit();
-        return true;
+        if ($statut_analyse === 'en_cours') {
+            addHistoriqueDossier($dossier_id, $daj_user_id, 'analyse_daj', 'Analyse DAJ en cours de rédaction');
+        } elseif ($dossier['statut'] === 'paye') {
+            // Passage à « analysé » : historique et notifications par le moteur
+            $r = executerTransition('terminer_analyse_daj', $dossier_id, $daj_user_id, $_SESSION['user_role'] ?? '',
+                                    'Conclusion : ' . $conclusion);
+            if (!$r['ok']) {
+                throw new RuntimeException($r['message']);
+            }
+            $message = 'Analyse transmise. L\'inspecteur et le chef de commission sont prévenus.';
+        } else {
+            // Inspection déjà faite (ou analyse corrigée) : le dossier ne change pas d'étape
+            addHistoriqueDossier($dossier_id, $daj_user_id, 'analyse_daj', 'Analyse DAJ transmise — conclusion : ' . $conclusion);
+            if ($dossier['statut'] === 'inspecte') {
+                createNotification($dossier_id, 'chef_commission',
+                    'L\'analyse juridique du dossier ' . $dossier['numero'] . ' est transmise (' . $conclusion
+                    . ') : vous pouvez valider l\'inspection.', 'analyse_daj');
+                $message = 'Analyse transmise. Le chef de commission peut maintenant valider l\'inspection.';
+            } else {
+                $message = 'Analyse mise à jour.';
+            }
+        }
+
+        if ($transaction_locale) {
+            $pdo->commit();
+        }
+        return ['ok' => true, 'message' => $message];
 
     } catch (Exception $e) {
-        $pdo->rollback();
+        if ($transaction_locale && $pdo->inTransaction()) {
+            $pdo->rollback();
+        }
         error_log("Erreur enregistrement analyse DAJ: " . $e->getMessage());
-        return false;
+        return ['ok' => false, 'message' => $e instanceof RuntimeException ? $e->getMessage() : 'Erreur lors de l\'enregistrement de l\'analyse.'];
     }
 }
 
@@ -217,29 +276,4 @@ function peutAnalyserDAJ($dossier_id) {
     return $dossier && $dossier['statut'] === 'paye';
 }
 
-/**
- * Marquer un dossier comme analysé par la DAJ
- */
-function marquerAnalyseDAJTerminee($dossier_id, $user_id) {
-    global $pdo;
-
-    try {
-        $pdo->beginTransaction();
-
-        // Mettre à jour le statut du dossier
-        updateStatutDossier($dossier_id, 'analyse_daj', 'Analyse juridique DAJ terminée');
-
-        // Créer une notification pour le service DPPG
-        $message = "Le dossier a été analysé juridiquement et est prêt pour inspection";
-        createNotification($dossier_id, 'cadre_dppg', $message, 'analyse_daj');
-
-        $pdo->commit();
-        return true;
-
-    } catch (Exception $e) {
-        $pdo->rollback();
-        error_log("Erreur finalisation analyse DAJ: " . $e->getMessage());
-        return false;
-    }
-}
 ?>

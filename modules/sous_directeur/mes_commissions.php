@@ -209,13 +209,12 @@ require_once '../../includes/header.php';
                                         </td>
                                         <td class="text-center">
                                             <?php if ($dossier['statut'] === 'inspecte'): ?>
-                                                <?php if ($dossier['inspection_id'] && !$dossier['valide_par_chef_commission']): ?>
+                                                <?php // Rapport ou fiche d'inspection : la page de validation oriente vers le bon support ?>
                                                 <a href="<?php echo url('modules/chef_commission/valider_inspection.php?id=' . $dossier['id']); ?>"
                                                    class="btn btn-warning btn-sm w-100 mb-1"
                                                    title="Valider le rapport d'inspection">
                                                     <i class="fas fa-check"></i> Valider
                                                 </a>
-                                                <?php endif; ?>
                                                 <a href="<?php echo url('modules/dossiers/view.php?id=' . $dossier['id']); ?>"
                                                    class="btn btn-primary btn-sm w-100"
                                                    title="Consulter le dossier et le rapport d'inspection"

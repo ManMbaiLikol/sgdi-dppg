@@ -483,7 +483,23 @@ function validerFicheInspection($fiche_id, $user_id) {
             return ['success' => false, 'erreurs' => ["Fiche introuvable"]];
         }
 
-        // 3. Mettre à jour statut fiche
+        // 3. Le dossier : soumission de l'inspection au chef de commission (moteur du circuit),
+        //    ou simple correction d'une fiche déjà transmise (le dossier ne change pas d'étape)
+        require_once __DIR__ . '/../../includes/workflow.php';
+        $stmt = $pdo->prepare('SELECT * FROM dossiers WHERE id = ?');
+        $stmt->execute([$fiche['dossier_id']]);
+        $dossier = $stmt->fetch(PDO::FETCH_ASSOC);
+        $transitions = workflowTransitions();
+        $soumission = in_array($dossier['statut'], $transitions['soumettre_inspection']['depuis'], true);
+        $deja_transmise = in_array($dossier['statut'], ['inspecte', 'validation_commission', 'visa_chef_service',
+                                                        'visa_sous_directeur', 'visa_directeur'], true);
+        if (!$soumission && !$deja_transmise) {
+            return ['success' => false, 'erreurs' => [
+                'Le dossier est au statut « ' . getStatutLabel($dossier['statut']) . ' » : l\'inspection ne peut être transmise qu\'après le paiement.'
+            ]];
+        }
+
+        // 4. Statut de la fiche
         $sql = "UPDATE fiches_inspection
                 SET statut = 'validee',
                     date_validation = NOW(),
@@ -492,51 +508,19 @@ function validerFicheInspection($fiche_id, $user_id) {
         $stmt = $pdo->prepare($sql);
         $stmt->execute([$user_id, $fiche_id]);
 
-        // 4. Mettre à jour statut dossier
-        $sql = "UPDATE dossiers
-                SET statut = 'inspecte'
-                WHERE id = ?";
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([$fiche['dossier_id']]);
-
-        // 5. Créer notification pour le chef de commission
-        $sql = "SELECT c.chef_commission_id, u.nom, u.prenom
-                FROM commissions c
-                LEFT JOIN users u ON c.chef_commission_id = u.id
-                WHERE c.dossier_id = ?
-                LIMIT 1";
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([$fiche['dossier_id']]);
-        $commission = $stmt->fetch();
-
-        if ($commission && $commission['chef_commission_id']) {
-            // Créer notification (si table notifications existe)
-            // Note: Vérifier d'abord si la colonne 'lien' existe
-            try {
-                $sql = "INSERT INTO notifications (user_id, type, message, date_creation)
-                        VALUES (?, 'inspection_validee', ?, NOW())";
-                $stmt = $pdo->prepare($sql);
-                $message = "Nouvelle inspection à valider pour le dossier N° " . $fiche['dossier_numero'];
-                $stmt->execute([$commission['chef_commission_id'], $message]);
-            } catch (Exception $e) {
-                // Table notifications n'existe peut-être pas encore ou structure différente
-                error_log("Notification non envoyée: " . $e->getMessage());
+        if ($soumission) {
+            // Statut « inspecté », historique et notification du chef de commission
+            $r = executerTransition('soumettre_inspection', $fiche['dossier_id'], $user_id, $_SESSION['user_role'] ?? '',
+                                    'Fiche d\'inspection validée par l\'inspecteur');
+            if (!$r['ok']) {
+                return ['success' => false, 'erreurs' => [$r['message']]];
             }
+            return ['success' => true, 'message' => "Fiche d'inspection validée et transmise au chef de commission."];
         }
 
-        // 6. Historique dossier
-        logAction(
-            $pdo,
-            $fiche['dossier_id'],
-            'inspection_validee',
-            "Fiche d'inspection validée par l'inspecteur",
-            $user_id
-        );
-
-        return [
-            'success' => true,
-            'message' => "Fiche d'inspection validée avec succès"
-        ];
+        logAction($pdo, $fiche['dossier_id'], 'fiche_inspection_corrigee',
+                  "Fiche d'inspection corrigée et revalidée par l'inspecteur", $user_id);
+        return ['success' => true, 'message' => "Correction de la fiche enregistrée (le dossier reste à son étape actuelle)."];
 
     } catch (Exception $e) {
         error_log("Erreur validation fiche: " . $e->getMessage());

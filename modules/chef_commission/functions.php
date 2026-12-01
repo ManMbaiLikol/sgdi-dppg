@@ -89,7 +89,7 @@ function approuverInspection($fiche_id, $chef_commission_id, $commentaires = '')
 
     try {
         // Récupérer la fiche
-        require_once '../fiche_inspection/functions.php';
+        require_once __DIR__ . '/../fiche_inspection/functions.php';
         $fiche = getFicheInspectionById($fiche_id);
 
         if (!$fiche) {
@@ -107,12 +107,14 @@ function approuverInspection($fiche_id, $chef_commission_id, $commentaires = '')
             throw new Exception("Vous n'êtes pas autorisé à valider cette inspection");
         }
 
-        // 1. Mettre à jour statut dossier
-        $sql = "UPDATE dossiers
-                SET statut = 'validation_commission'
-                WHERE id = ?";
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([$fiche['dossier_id']]);
+        // 1. Statut, historique et notification du Chef de Service : moteur du circuit
+        //    (contrôle aussi le statut « inspecté » et l'analyse DAJ transmise)
+        require_once __DIR__ . '/../../includes/workflow.php';
+        $r = executerTransition('valider_inspection', $fiche['dossier_id'], $chef_commission_id,
+                                $_SESSION['user_role'] ?? '', $commentaires);
+        if (!$r['ok']) {
+            throw new Exception($r['message']);
+        }
 
         // 2. Enregistrer la validation
         $sql = "INSERT INTO validations_commission
@@ -125,33 +127,6 @@ function approuverInspection($fiche_id, $chef_commission_id, $commentaires = '')
             $chef_commission_id,
             $commentaires
         ]);
-
-        // 3. Notification chef service
-        $sql = "SELECT id FROM users WHERE role = 'chef_service' LIMIT 1";
-        $stmt = $pdo->query($sql);
-        $chef_service = $stmt->fetch();
-
-        if ($chef_service) {
-            $sql = "INSERT INTO notifications (user_id, type, titre, message, dossier_id, lue, date_creation)
-                    VALUES (?, 'validation_commission', 'Inspection approuvée', ?, ?, 0, NOW())";
-            $stmt = $pdo->prepare($sql);
-            $message = "Inspection approuvée pour le dossier N° " . $fiche['dossier_numero'];
-
-            try {
-                $stmt->execute([$chef_service['id'], $message, $fiche['dossier_id']]);
-            } catch (Exception $e) {
-                error_log("Notification non envoyée: " . $e->getMessage());
-            }
-        }
-
-        // 4. Historique
-        require_once '../dossiers/functions.php';
-        ajouterHistoriqueDossier(
-            $fiche['dossier_id'],
-            'validation_commission',
-            "Inspection approuvée par le chef de commission" . ($commentaires ? " - " . $commentaires : ""),
-            $chef_commission_id
-        );
 
         return true;
 
@@ -173,7 +148,7 @@ function rejeterInspection($fiche_id, $chef_commission_id, $motif) {
 
     try {
         // Récupérer la fiche
-        require_once '../fiche_inspection/functions.php';
+        require_once __DIR__ . '/../fiche_inspection/functions.php';
         $fiche = getFicheInspectionById($fiche_id);
 
         if (!$fiche) {
@@ -191,12 +166,13 @@ function rejeterInspection($fiche_id, $chef_commission_id, $motif) {
             throw new Exception("Vous n'êtes pas autorisé à rejeter cette inspection");
         }
 
-        // 1. Remettre dossier en inspection
-        $sql = "UPDATE dossiers
-                SET statut = 'paye'
-                WHERE id = ?";
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([$fiche['dossier_id']]);
+        // 1. Renvoi à l'inspecteur : moteur du circuit (statut de retour, historique, notification)
+        require_once __DIR__ . '/../../includes/workflow.php';
+        $r = executerTransition('renvoyer_inspection', $fiche['dossier_id'], $chef_commission_id,
+                                $_SESSION['user_role'] ?? '', $motif);
+        if (!$r['ok']) {
+            throw new Exception($r['message']);
+        }
 
         // 2. Remettre fiche en brouillon
         $sql = "UPDATE fiches_inspection
@@ -216,29 +192,6 @@ function rejeterInspection($fiche_id, $chef_commission_id, $motif) {
             $chef_commission_id,
             $motif
         ]);
-
-        // 4. Notification inspecteur
-        if ($fiche['valideur_id']) {
-            $sql = "INSERT INTO notifications (user_id, type, titre, message, dossier_id, lue, date_creation)
-                    VALUES (?, 'inspection_rejetee', 'Inspection rejetée', ?, ?, 0, NOW())";
-            $stmt = $pdo->prepare($sql);
-            $message = "Votre inspection a été rejetée : " . $motif;
-
-            try {
-                $stmt->execute([$fiche['valideur_id'], $message, $fiche['dossier_id']]);
-            } catch (Exception $e) {
-                error_log("Notification non envoyée: " . $e->getMessage());
-            }
-        }
-
-        // 5. Historique
-        require_once '../dossiers/functions.php';
-        ajouterHistoriqueDossier(
-            $fiche['dossier_id'],
-            'inspection_rejetee',
-            "Inspection rejetée par le chef de commission : " . $motif,
-            $chef_commission_id
-        );
 
         return true;
 

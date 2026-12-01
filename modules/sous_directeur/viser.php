@@ -2,6 +2,7 @@
 // Page de visa - Sous-Directeur
 require_once '../../includes/auth.php';
 require_once '../../modules/dossiers/functions.php';
+require_once '../../includes/workflow.php';
 
 requireRole('sous_directeur');
 
@@ -35,59 +36,24 @@ $stmt_visas = $pdo->prepare($sql_visas);
 $stmt_visas->execute([$dossier_id]);
 $visas = $stmt_visas->fetchAll();
 
-// Traitement du formulaire
+// Traitement du formulaire : visa ou renvoi au Chef de Service (seul le Ministre rejette un dossier).
+// Statut, visa, historique et notifications : moteur du circuit (includes/workflow.php).
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!verifyCSRFToken($_POST['csrf_token'] ?? '')) {
         $error = 'Token de sécurité invalide';
     } else {
-        $action = cleanInput($_POST['action'] ?? '');
-        $observations = cleanInput($_POST['observations'] ?? '');
-
-        if (empty($action)) {
-            $error = 'Veuillez sélectionner une action';
+        $transitions = ['approuve' => 'visa_sous_directeur', 'demande_modification' => 'renvoi_sous_directeur'];
+        $action = $_POST['action'] ?? '';
+        if (!isset($transitions[$action])) {
+            $error = 'Veuillez choisir : apposer le visa ou renvoyer au Chef de Service.';
         } else {
-            try {
-                $pdo->beginTransaction();
-
-                // Enregistrer le visa
-                $sql_insert = "INSERT INTO visas (dossier_id, user_id, role, action, observations)
-                               VALUES (?, ?, 'sous_directeur', ?, ?)";
-                $stmt_insert = $pdo->prepare($sql_insert);
-                $stmt_insert->execute([$dossier_id, $_SESSION['user_id'], $action, $observations]);
-
-                // Mettre à jour le statut du dossier
-                if ($action === 'approuve') {
-                    $nouveau_statut = 'visa_sous_directeur';
-                    $description = 'Visa accordé par le Sous-Directeur';
-                } elseif ($action === 'rejete') {
-                    $nouveau_statut = 'rejete';
-                    $description = 'Dossier rejeté par le Sous-Directeur';
-                } else {
-                    $nouveau_statut = 'validation_commission';
-                    $description = 'Demande de modification par le Sous-Directeur';
-                }
-
-                $sql_update = "UPDATE dossiers SET statut = ? WHERE id = ?";
-                $stmt_update = $pdo->prepare($sql_update);
-                $stmt_update->execute([$nouveau_statut, $dossier_id]);
-
-                // Logger l'action
-                logAction($pdo, $dossier_id, 'visa_sous_directeur', $description, $_SESSION['user_id'], $dossier['statut'], $nouveau_statut);
-
-                $pdo->commit();
-
-                // Prévenir l'étape suivante du circuit (après l'enregistrement : un échec d'envoi n'annule pas le visa)
-                if ($action === 'approuve') {
-                    require_once __DIR__ . '/../../includes/notifications.php';
-                    notifierVisa($dossier_id, 'sous_directeur', 'approuve');
-                }
-
-                redirect(url('modules/sous_directeur/dashboard.php'), 'Visa enregistré avec succès', 'success');
-
-            } catch (Exception $e) {
-                $pdo->rollBack();
-                $error = 'Erreur lors de l\'enregistrement du visa: ' . $e->getMessage();
+            $r = executerTransition($transitions[$action], $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'], trim($_POST['observations'] ?? ''));
+            if ($r['ok']) {
+                redirect(url('modules/sous_directeur/dashboard.php'),
+                    $action === 'approuve' ? 'Visa apposé. Le dossier est transmis au Directeur.' : 'Dossier renvoyé au Chef de Service, avec vos observations.',
+                    $action === 'approuve' ? 'success' : 'info');
             }
+            $error = $r['message'];
         }
     }
 }
@@ -173,30 +139,26 @@ require_once '../../includes/header.php';
                                 <input class="form-check-input" type="radio" name="action" value="approuve" id="approuve" required>
                                 <label class="form-check-label" for="approuve">
                                     <i class="fas fa-check-circle text-success"></i>
-                                    <strong>Approuver</strong> - Le dossier passera au Directeur pour le visa final
+                                    <strong>Apposer le visa</strong> - Le dossier passe au Directeur pour le visa final
                                 </label>
                             </div>
                             <div class="form-check">
                                 <input class="form-check-input" type="radio" name="action" value="demande_modification" id="modification">
                                 <label class="form-check-label" for="modification">
-                                    <i class="fas fa-edit text-warning"></i>
-                                    <strong>Demander une modification</strong> - Le dossier retournera en arrière
+                                    <i class="fas fa-rotate-left text-warning"></i>
+                                    <strong>Renvoyer au Chef de Service</strong> - Pour complément ou correction
                                 </label>
                             </div>
-                            <div class="form-check">
-                                <input class="form-check-input" type="radio" name="action" value="rejete" id="rejete">
-                                <label class="form-check-label" for="rejete">
-                                    <i class="fas fa-times-circle text-danger"></i>
-                                    <strong>Rejeter</strong> - Le dossier sera définitivement rejeté
-                                </label>
-                            </div>
+                            <p class="small text-muted mt-2 mb-0">
+                                <i class="fas fa-info-circle"></i> Le rejet définitif d'un dossier relève du seul Ministre.
+                            </p>
                         </div>
 
                         <div class="mb-3">
                             <label for="observations" class="form-label"><strong>Observations</strong></label>
                             <textarea class="form-control" id="observations" name="observations" rows="4"
                                       placeholder="Vos observations sur ce dossier..."></textarea>
-                            <small class="text-muted">Les observations sont optionnelles mais recommandées.</small>
+                            <small class="text-muted">Obligatoires en cas de renvoi.</small>
                         </div>
 
                         <div class="d-grid gap-2">

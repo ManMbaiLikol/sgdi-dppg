@@ -3,6 +3,7 @@
 require_once '../../includes/auth.php';
 require_once 'functions.php';
 require_once '../notes_frais/functions.php';
+require_once '../../includes/workflow.php';
 
 requireRole('billeteur');
 
@@ -16,10 +17,15 @@ if (!$dossier) {
     redirect(url('modules/dossiers/list.php'), 'Dossier introuvable', 'error');
 }
 
-if ($dossier['statut'] !== 'en_cours') {
+if (!in_array($dossier['statut'], WF_STATUTS_AVANT_PAIEMENT, true)) {
     redirect(url('modules/dossiers/view.php?id=' . $dossier_id),
             'Ce dossier n\'est pas au stade d\'enregistrement de paiement', 'error');
 }
+
+// Ordre normal : commission → note de frais → paiement. Si la commission n'est pas encore
+// constituée (force majeure, dossier avancé), le paiement est « anticipé » : motif obligatoire,
+// pas de note de frais exigée, et le Chef de Service est prévenu pour constituer la commission.
+$paiement_anticipe = !wfCommission($dossier_id);
 
 // Vérifier si un paiement n'existe pas déjà
 $sql = "SELECT * FROM paiements WHERE dossier_id = ?";
@@ -34,7 +40,7 @@ if ($paiement_existant) {
 
 // Récupérer la note de frais du dossier
 $note_frais = getNoteFreaisParDossier($dossier_id);
-if (!$note_frais) {
+if (!$note_frais && !$paiement_anticipe) {
     redirect(url('modules/dossiers/view.php?id=' . $dossier_id),
             'Aucune note de frais trouvée pour ce dossier. Veuillez d\'abord créer la note de frais.', 'error');
 }
@@ -57,8 +63,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
             $errors[] = 'Le montant doit être supérieur à zéro';
         }
 
-        // Validation du montant avec la note de frais
-        if ($montant != $note_frais['montant_total']) {
+        $motif_anticipe = trim($_POST['motif_anticipe'] ?? '');
+        if ($paiement_anticipe && $motif_anticipe === '') {
+            $errors[] = 'La commission n\'est pas encore constituée : indiquez le motif de ce paiement anticipé';
+        }
+
+        // Validation du montant avec la note de frais (s'il y en a une)
+        if ($note_frais && $montant != $note_frais['montant_total']) {
             $errors[] = sprintf(
                 'Le montant payé (%s FCFA) doit correspondre exactement au montant de la note de frais (%s FCFA)',
                 number_format($montant, 0, ',', ' '),
@@ -88,10 +99,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         }
 
         if (empty($errors)) {
+            // Réutilise une transaction déjà ouverte (même règle que le moteur du circuit)
             $transaction_started = false;
             try {
-                $pdo->beginTransaction();
-                $transaction_started = true;
+                if (!$pdo->inTransaction()) {
+                    $pdo->beginTransaction();
+                    $transaction_started = true;
+                }
 
                 // Enregistrer le paiement
                 $sql = "INSERT INTO paiements (dossier_id, montant, devise, mode_paiement,
@@ -111,64 +125,26 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
 
                 if ($result) {
-                    // Changer le statut du dossier (sans démarrer de nouvelle transaction)
-                    $statut_change = changerStatutDossier($dossier_id, 'paye', $_SESSION['user_id'],
-                                       sprintf('Paiement enregistré: %s %s via %s',
-                                               number_format($montant, 0, ',', ' '), $devise, $mode_paiement), false);
-
-                    if (!$statut_change) {
-                        throw new Exception('Erreur lors du changement de statut du dossier');
+                    // Statut « payé », historique et notifications (commission, Chef de Service) : moteur du circuit
+                    $detail = sprintf('%s %s par %s', number_format($montant, 0, ',', ' '), $devise, $mode_paiement);
+                    $r = executerTransition(
+                        $paiement_anticipe ? 'enregistrer_paiement_anticipe' : 'enregistrer_paiement',
+                        $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'],
+                        $paiement_anticipe ? $motif_anticipe . ' — ' . $detail : 'Paiement de ' . $detail
+                    );
+                    if (!$r['ok']) {
+                        throw new Exception($r['message']);
                     }
 
-                    // Récupérer les membres de la commission pour notification
-                    $stmt_commission = $pdo->prepare("
-                        SELECT chef_commission_id, cadre_dppg_id, cadre_daj_id
-                        FROM commissions
-                        WHERE dossier_id = ?
-                    ");
-                    $stmt_commission->execute([$dossier_id]);
-                    $commission = $stmt_commission->fetch();
-
-                    if ($commission) {
-                        // Récupérer les emails des membres
-                        $membres_ids = array_filter([
-                            $commission['chef_commission_id'],
-                            $commission['cadre_dppg_id'],
-                            $commission['cadre_daj_id']
-                        ]);
-
-                        if (!empty($membres_ids)) {
-                            $placeholders = implode(',', array_fill(0, count($membres_ids), '?'));
-                            $stmt_emails = $pdo->prepare("
-                                SELECT id, email, nom, prenom
-                                FROM users
-                                WHERE id IN ($placeholders)
-                            ");
-                            $stmt_emails->execute($membres_ids);
-                            $membres = $stmt_emails->fetchAll();
-
-                            // Envoyer notification par email à chaque membre
-                            foreach ($membres as $membre) {
-                                if (!empty($membre['email'])) {
-                                    $subject = "Paiement enregistré - Dossier " . $dossier['numero'];
-                                    $message = "Bonjour " . $membre['prenom'] . " " . $membre['nom'] . ",\n\n";
-                                    $message .= "Le paiement du dossier " . $dossier['numero'] . " a été enregistré.\n\n";
-                                    $message .= "Demandeur: " . $dossier['nom_demandeur'] . "\n";
-                                    $message .= "Montant: " . number_format($montant, 0, ',', ' ') . " " . $devise . "\n";
-                                    $message .= "Mode: " . ucfirst($mode_paiement) . "\n\n";
-                                    $message .= "Le dossier est maintenant disponible pour inspection.\n\n";
-                                    $message .= "Cordialement,\nSystème SGDI";
-
-                                    mail($membre['email'], $subject, $message, "From: noreply@sgdi.cm");
-                                }
-                            }
-                        }
+                    if ($transaction_started) {
+                        $pdo->commit();
                     }
-
-                    $pdo->commit();
                     $transaction_started = false; // Transaction terminée
                     redirect(url('modules/dossiers/view.php?id=' . $dossier_id),
-                            'Paiement enregistré avec succès. Les membres de la commission ont été notifiés.', 'success');
+                        $paiement_anticipe
+                            ? 'Paiement anticipé enregistré. Le Chef de Service est prévenu pour constituer la commission.'
+                            : 'Paiement enregistré. Les membres de la commission et le Chef de Service sont prévenus.',
+                        'success');
                 } else {
                     throw new Exception('Erreur lors de l\'enregistrement du paiement');
                 }
@@ -184,8 +160,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     }
 }
 
-// Le montant est maintenant celui de la note de frais
-$montant_requis = $note_frais['montant_total'];
+// Le montant est celui de la note de frais (aucun montant imposé pour un paiement anticipé sans note)
+$montant_requis = $note_frais ? $note_frais['montant_total'] : '';
 
 $page_title = 'Enregistrement paiement - Dossier ' . $dossier['numero'];
 require_once '../../includes/ui.php';
@@ -213,6 +189,19 @@ require_once '../../includes/header.php';
                 </div>
                 <?php endif; ?>
 
+                <?php if ($paiement_anticipe): ?>
+                <div class="alert alert-warning">
+                    <h6><i class="fas fa-triangle-exclamation"></i> Paiement anticipé</h6>
+                    <p class="mb-0">
+                        La commission de ce dossier n'est pas encore constituée<?php echo $note_frais ? '' : ' et aucune note de frais n\'a été émise'; ?>.
+                        Le paiement peut être enregistré dans un cas de force majeure ou pour un dossier avancé :
+                        <strong>indiquez-en le motif</strong>. Le Chef de Service sera prévenu pour constituer la commission ;
+                        l'analyse juridique et l'inspection commenceront ensuite.
+                    </p>
+                </div>
+                <?php endif; ?>
+
+                <?php if ($note_frais): ?>
                 <div class="alert alert-info">
                     <h6><i class="fas fa-receipt"></i> Note de frais du dossier</h6>
                     <div class="row">
@@ -252,13 +241,24 @@ require_once '../../includes/header.php';
                         Aucun montant différent ne sera accepté.
                     </p>
                 </div>
+                <?php endif; ?>
 
                 <form method="POST">
                     <input type="hidden" name="csrf_token" value="<?php echo generateCSRFToken(); ?>">
 
+                    <?php if ($paiement_anticipe): ?>
+                    <div class="mb-3">
+                        <label for="motif_anticipe" class="form-label">Motif du paiement anticipé *</label>
+                        <textarea class="form-control" id="motif_anticipe" name="motif_anticipe" rows="2" required
+                                  placeholder="Ex. : dossier avancé, paiement reçu au guichet avant la constitution de la commission"><?php echo sanitize($_POST['motif_anticipe'] ?? ''); ?></textarea>
+                    </div>
+                    <?php endif; ?>
+
                     <div class="row mb-3">
                         <div class="col-md-8">
-                            <label for="montant" class="form-label">Montant payé * <small class="text-success">(doit être exactement <?php echo number_format($montant_requis, 0, ',', ' '); ?> FCFA)</small></label>
+                            <label for="montant" class="form-label">Montant payé *
+                                <?php if ($note_frais): ?><small class="text-success">(doit être exactement <?php echo number_format($montant_requis, 0, ',', ' '); ?> FCFA)</small><?php endif; ?>
+                            </label>
                             <input type="number" class="form-control" id="montant" name="montant" step="0.01" min="0"
                                    value="<?php echo htmlspecialchars($_POST['montant'] ?? $montant_requis, ENT_QUOTES, 'UTF-8'); ?>"
                                    data-required-amount="<?php echo htmlspecialchars($montant_requis, ENT_QUOTES, 'UTF-8'); ?>"
@@ -388,6 +388,8 @@ document.getElementById('montant').addEventListener('input', function() {
     const requiredAmount = parseFloat(this.dataset.requiredAmount);
     const statusElement = document.getElementById('montant-status');
     const submitButton = document.querySelector('button[type="submit"]');
+    // Paiement anticipé sans note de frais : aucun montant imposé
+    if (isNaN(requiredAmount)) { statusElement.textContent = ''; return; }
 
     if (value === 0) {
         statusElement.textContent = '';

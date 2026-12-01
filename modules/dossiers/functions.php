@@ -748,7 +748,8 @@ function getActionsPossibles($dossier, $user_role) {
             break;
 
         case 'cadre_daj':
-            if (in_array($dossier['statut'], ['paye', 'en_cours'])) {
+            // Après paiement, jusqu'à la validation de la commission (l'inspection peut être faite avant)
+            if (in_array($dossier['statut'], ['paye', 'analyse_daj', 'inspecte'])) {
                 $actions[] = ['action' => 'analyser_dossier', 'label' => 'Analyser le dossier', 'class' => 'info'];
             }
             break;
@@ -760,12 +761,8 @@ function getActionsPossibles($dossier, $user_role) {
             break;
 
         case 'directeur':
-            if ($dossier['statut'] === 'inspecte') {
-                $actions[] = ['action' => 'valider_rapport', 'label' => 'Valider le rapport', 'class' => 'info'];
-            }
-            if ($dossier['statut'] === 'valide') {
-                $actions[] = ['action' => 'prendre_decision', 'label' => 'Prendre la décision', 'class' => 'dark'];
-            }
+            // Le Directeur intervient par son visa (3/3) : bouton du circuit dans la fiche dossier.
+            // (« Valider le rapport » et « Prendre la décision » relevaient d'un circuit antérieur.)
             break;
     }
 

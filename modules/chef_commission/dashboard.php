@@ -3,7 +3,8 @@
 require_once '../../includes/auth.php';
 require_once '../dossiers/functions.php';
 
-requireRole('chef_commission');
+require_once __DIR__ . '/../../includes/workflow.php';
+exigerChefDeCommission();
 
 $page_title = 'Tableau de bord - Chef de Commission';
 $user_id = $_SESSION['user_id'];

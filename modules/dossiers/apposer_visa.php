@@ -2,7 +2,7 @@
 // Apposer visa Chef Service - SGDI MVP
 require_once '../../includes/auth.php';
 require_once 'functions.php';
-require_once '../../includes/notifications.php';
+require_once '../../includes/workflow.php';
 
 requireRole('chef_service');
 
@@ -19,126 +19,39 @@ if (!$dossier) {
     redirect(url('modules/dossiers/viser_inspections.php'), 'Dossier non trouvé', 'error');
 }
 
-// Vérifier que le dossier est bien au statut 'inspecte'
-if ($dossier['statut'] !== 'inspecte') {
+// Le visa 1/3 suit la validation par la commission (le moteur du circuit le vérifie aussi)
+if ($dossier['statut'] !== 'validation_commission') {
     redirect(url('modules/dossiers/viser_inspections.php'),
-        'Ce dossier n\'est pas au statut "inspecté"', 'error');
+        'Ce dossier n\'attend pas votre visa : il doit d\'abord être validé par le chef de commission.', 'error');
 }
 
-// Récupérer l'inspection si elle existe (même si pas validée)
+// Inspection (rapport) si elle existe ; sinon l'inspection a été faite par fiche
 $sql = "SELECT * FROM inspections WHERE dossier_id = ?";
 $stmt = $pdo->prepare($sql);
 $stmt->execute([$dossier_id]);
 $inspection = $stmt->fetch();
 
-// Note: On permet de viser même si l'inspection n'est pas validée par le chef de commission
-// Le Chef Service a l'autorité pour viser directement
-
-// Vérifier qu'il n'y a pas déjà un visa chef service
-$sql = "SELECT * FROM visas WHERE dossier_id = ? AND role = 'chef_service'";
-$stmt = $pdo->prepare($sql);
-$stmt->execute([$dossier_id]);
-$visa_existant = $stmt->fetch();
-
-if ($visa_existant) {
-    redirect(url('modules/dossiers/view.php?id=' . $dossier_id),
-        'Vous avez déjà visé ce dossier', 'info');
-}
-
-// Traitement du formulaire
+// Traitement du formulaire : visa ou renvoi à la commission (seul le Ministre rejette un dossier)
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     exigerCSRF();
-    try {
-        $pdo->beginTransaction();
+    $action = $_POST['action'] ?? '';
+    $observations = trim($_POST['observations'] ?? '');
+    $transitions = ['approuve' => 'visa_chef_service', 'demande_modification' => 'renvoi_chef_service'];
 
-        $action = sanitize($_POST['action'] ?? '');
-        $observations = sanitize($_POST['observations'] ?? '');
-
-        if (!in_array($action, ['approuve', 'rejete', 'demande_modification'])) {
-            throw new Exception('Action invalide');
-        }
-
-        // Insérer le visa
-        $sql = "INSERT INTO visas (dossier_id, user_id, role, action, observations, date_visa)
-                VALUES (?, ?, 'chef_service', ?, ?, NOW())";
-        $stmt = $pdo->prepare($sql);
-        $stmt->execute([$dossier_id, $_SESSION['user_id'], $action, $observations]);
-
-        // Mettre à jour le statut du dossier
-        if ($action === 'approuve') {
-            // Transmettre au sous-directeur
-            $nouveau_statut = 'visa_chef_service';
-            $sql = "UPDATE dossiers SET statut = ?, date_modification = NOW() WHERE id = ?";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([$nouveau_statut, $dossier_id]);
-
-            // Ajouter dans l'historique
-            $sql = "INSERT INTO historique (dossier_id, user_id, action, description, date_action)
-                    VALUES (?, ?, 'visa_chef_service', ?, NOW())";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([
-                $dossier_id,
-                $_SESSION['user_id'],
-                'Visa Chef Service SDTD approuvé - Transmission au Sous-Directeur SDTD'
-            ]);
-
-            $message = 'Votre visa a été apposé avec succès. Le dossier a été transmis au Sous-Directeur SDTD.';
-            $type = 'success';
-
-        } elseif ($action === 'rejete') {
-            // Rejeter le dossier
-            $nouveau_statut = 'rejete';
-            $sql = "UPDATE dossiers SET statut = ?, date_modification = NOW() WHERE id = ?";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([$nouveau_statut, $dossier_id]);
-
-            // Ajouter dans l'historique
-            $sql = "INSERT INTO historique (dossier_id, user_id, action, description, date_action)
-                    VALUES (?, ?, 'visa_chef_service_rejete', ?, NOW())";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([
-                $dossier_id,
-                $_SESSION['user_id'],
-                'Visa Chef Service SDTD rejeté : ' . $observations
-            ]);
-
-            $message = 'Le dossier a été rejeté.';
-            $type = 'warning';
-
-        } else { // demande_modification
-            // Retourner à l'inspection
-            $nouveau_statut = 'analyse_daj';
-            $sql = "UPDATE dossiers SET statut = ?, date_modification = NOW() WHERE id = ?";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([$nouveau_statut, $dossier_id]);
-
-            // Ajouter dans l'historique
-            $sql = "INSERT INTO historique (dossier_id, user_id, action, description, date_action)
-                    VALUES (?, ?, 'demande_modification_visa', ?, NOW())";
-            $stmt = $pdo->prepare($sql);
-            $stmt->execute([
-                $dossier_id,
-                $_SESSION['user_id'],
-                'Demande de modification par Chef Service SDTD : ' . $observations
-            ]);
-
-            $message = 'Demande de modification enregistrée. Le dossier retourne à la commission.';
-            $type = 'info';
-        }
-
-        // Envoyer notifications si approuvé
-        if ($action === 'approuve') {
-            notifierVisa($dossier_id, 'chef_service', 'approuve');
-        }
-
-        $pdo->commit();
-        redirect(url('modules/dossiers/viser_inspections.php'), $message, $type);
-
-    } catch (Exception $e) {
-        $pdo->rollBack();
-        redirect(url('modules/dossiers/apposer_visa.php?id=' . $dossier_id),
-            'Erreur lors de l\'enregistrement du visa : ' . $e->getMessage(), 'error');
+    if (!isset($transitions[$action])) {
+        redirect(url('modules/dossiers/apposer_visa.php?id=' . $dossier_id), 'Action invalide.', 'error');
     }
+
+    // Statut, visa, historique et notifications : moteur du circuit
+    $r = executerTransition($transitions[$action], $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'], $observations);
+    if (!$r['ok']) {
+        redirect(url('modules/dossiers/apposer_visa.php?id=' . $dossier_id), $r['message'], 'error');
+    }
+    redirect(url('modules/dossiers/viser_inspections.php'),
+        $action === 'approuve'
+            ? 'Visa apposé. Le dossier est transmis au Sous-Directeur SDTD.'
+            : 'Dossier renvoyé au chef de commission, avec vos observations.',
+        $action === 'approuve' ? 'success' : 'info');
 }
 
 $page_title = 'Apposer visa - ' . $dossier['numero'];
@@ -284,50 +197,41 @@ require_once '../../includes/header.php';
                                 <strong>Décision <span class="text-danger">*</span></strong>
                             </label>
                             <div class="row">
-                                <div class="col-md-4">
+                                <div class="col-md-6">
                                     <div class="form-check card">
                                         <div class="card-body">
                                             <input class="form-check-input" type="radio" name="action" id="action_approuve" value="approuve" required>
                                             <label class="form-check-label ms-2" for="action_approuve">
                                                 <i class="fas fa-check-circle text-success"></i>
-                                                <strong>Approuver</strong>
+                                                <strong>Apposer le visa</strong>
                                                 <br><small class="text-muted">Transmettre au Sous-Directeur</small>
                                             </label>
                                         </div>
                                     </div>
                                 </div>
-                                <div class="col-md-4">
+                                <div class="col-md-6">
                                     <div class="form-check card">
                                         <div class="card-body">
                                             <input class="form-check-input" type="radio" name="action" id="action_modification" value="demande_modification">
                                             <label class="form-check-label ms-2" for="action_modification">
-                                                <i class="fas fa-edit text-warning"></i>
-                                                <strong>Demander modification</strong>
-                                                <br><small class="text-muted">Retour à la commission</small>
-                                            </label>
-                                        </div>
-                                    </div>
-                                </div>
-                                <div class="col-md-4">
-                                    <div class="form-check card">
-                                        <div class="card-body">
-                                            <input class="form-check-input" type="radio" name="action" id="action_rejete" value="rejete">
-                                            <label class="form-check-label ms-2" for="action_rejete">
-                                                <i class="fas fa-times-circle text-danger"></i>
-                                                <strong>Rejeter</strong>
-                                                <br><small class="text-muted">Clôturer négativement</small>
+                                                <i class="fas fa-rotate-left text-warning"></i>
+                                                <strong>Renvoyer à la commission</strong>
+                                                <br><small class="text-muted">Le chef de commission revoit le dossier</small>
                                             </label>
                                         </div>
                                     </div>
                                 </div>
                             </div>
+                            <p class="small text-muted mt-2 mb-0">
+                                <i class="fas fa-info-circle"></i> Le rejet définitif d'un dossier relève du seul Ministre.
+                            </p>
                         </div>
 
                         <!-- Observations -->
                         <div class="mb-4">
                             <label for="observations" class="form-label">
                                 <strong>Observations</strong>
-                                <small class="text-muted">(Obligatoire en cas de rejet ou demande de modification)</small>
+                                <small class="text-muted">(Obligatoires en cas de renvoi)</small>
                             </label>
                             <textarea class="form-control" id="observations" name="observations" rows="5"
                                       placeholder="Indiquez vos observations, remarques ou justifications..."></textarea>

@@ -3,6 +3,7 @@
 require_once '../../includes/auth.php';
 require_once '../../modules/dossiers/functions.php';
 require_once '../../includes/reprise_functions.php';
+require_once '../../includes/workflow.php';
 
 requireRole('cabinet');
 
@@ -37,56 +38,68 @@ $stmt_visas = $pdo->prepare($sql_visas);
 $stmt_visas->execute([$dossier_id]);
 $visas = $stmt_visas->fetchAll();
 
-// Traitement du formulaire
+// Traitement du formulaire : approuver, refuser (seul rejet définitif du circuit) ou renvoyer au Directeur.
+// Statut, historique et notifications : moteur du circuit (includes/workflow.php).
+// La publication au registre public est automatique : il affiche les dossiers « autorisés »
+// avec leur décision (table decisions).
 if ($_SERVER['REQUEST_METHOD'] === 'POST') {
     if (!verifyCSRFToken($_POST['csrf_token'] ?? '')) {
         $error = 'Token de sécurité invalide';
     } else {
-        $decision = cleanInput($_POST['decision'] ?? '');
-        $reference = cleanInput($_POST['reference'] ?? '');
-        $observations = cleanInput($_POST['observations'] ?? '');
+        $transitions = ['approuve' => 'decision_approuver', 'refuse' => 'decision_refuser', 'renvoi' => 'renvoi_cabinet'];
+        $decision = $_POST['decision'] ?? '';
+        $reference = trim($_POST['reference'] ?? '');
+        $observations = trim($_POST['observations'] ?? '');
 
-        if (empty($decision) || empty($reference)) {
-            $error = 'La décision et la référence sont obligatoires';
+        if (!isset($transitions[$decision])) {
+            $error = 'Veuillez choisir : approuver, refuser ou renvoyer au Directeur.';
+        } elseif ($decision !== 'renvoi' && $reference === '') {
+            $error = 'La référence de l\'arrêté est obligatoire pour une décision.';
+        } elseif ($decision === 'refuse' && $observations === '') {
+            $error = 'Le motif du refus est obligatoire.';
         } else {
+            $transaction_locale = !$pdo->inTransaction();
             try {
-                $pdo->beginTransaction();
-
-                // Enregistrer la décision
-                $sql_decision = "INSERT INTO decisions (dossier_id, decision, reference_decision, motif, date_decision)
-                                 VALUES (?, ?, ?, ?, NOW())";
-                $stmt_decision = $pdo->prepare($sql_decision);
-                $stmt_decision->execute([$dossier_id, $decision, $reference, $observations]);
-
-                // Mettre à jour le statut du dossier
-                if ($decision === 'approuve') {
-                    $nouveau_statut = 'autorise';
-                    $description = 'Dossier approuvé par décision ministérielle - Réf: ' . $reference;
-                } else {
-                    $nouveau_statut = 'rejete';
-                    $description = 'Dossier refusé par décision ministérielle - Réf: ' . $reference;
+                if ($transaction_locale) {
+                    $pdo->beginTransaction();
                 }
 
-                $sql_update = "UPDATE dossiers SET statut = ? WHERE id = ?";
-                $stmt_update = $pdo->prepare($sql_update);
-                $stmt_update->execute([$nouveau_statut, $dossier_id]);
+                // Le moteur verrouille le dossier et vérifie qu'il attend bien la décision
+                $r = executerTransition($transitions[$decision], $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'],
+                    $decision === 'renvoi' ? $observations : trim('Arrêté ' . $reference . ($observations !== '' ? ' — ' . $observations : '')));
+                if (!$r['ok']) {
+                    throw new RuntimeException($r['message']);
+                }
 
-                // Logger l'action
-                logAction($pdo, $dossier_id, 'decision_ministerielle', $description, $_SESSION['user_id'], $dossier['statut'], $nouveau_statut);
+                if ($decision !== 'renvoi') {
+                    $pdo->prepare("INSERT INTO decisions (dossier_id, decision, reference_decision, motif, date_decision, autorite_decisionnaire)
+                                   VALUES (?, ?, ?, ?, CURDATE(), 'Ministre de l''Eau et de l''Énergie')")
+                        ->execute([$dossier_id, $decision, $reference, $observations !== '' ? $observations : null]);
+                    $pdo->prepare('UPDATE dossiers SET numero_decision_ministerielle = ?, date_decision_ministerielle = CURDATE() WHERE id = ?')
+                        ->execute([$reference, $dossier_id]);
+                }
 
                 // Reprise approuvée : la station existante continue sous ce dossier (nouvelle dénomination)
-                if ($decision === 'approuve') repriseAppliquerApprobation($dossier, $reference, $_SESSION['user_id']);
+                if ($decision === 'approuve') {
+                    repriseAppliquerApprobation($dossier, $reference, $_SESSION['user_id']);
+                }
 
-                // Note: infrastructures_geolocalisees est une vue basée sur la table dossiers
-                // Elle se met à jour automatiquement quand le statut devient 'autorise'
+                if ($transaction_locale) {
+                    $pdo->commit();
+                }
 
-                $pdo->commit();
-
-                redirect(url('modules/ministre/dashboard.php'), 'Décision enregistrée avec succès', 'success');
+                $messages = [
+                    'approuve' => 'Implantation approuvée. Le dossier est publié au registre public.',
+                    'refuse' => 'Implantation refusée. La décision est enregistrée.',
+                    'renvoi' => 'Dossier renvoyé au Directeur pour complément.',
+                ];
+                redirect(url('modules/ministre/dashboard.php'), $messages[$decision], $decision === 'refuse' ? 'warning' : 'success');
 
             } catch (Exception $e) {
-                $pdo->rollBack();
-                $error = 'Erreur lors de l\'enregistrement de la décision: ' . $e->getMessage();
+                if ($transaction_locale && $pdo->inTransaction()) {
+                    $pdo->rollBack();
+                }
+                $error = $e instanceof RuntimeException ? $e->getMessage() : 'Erreur lors de l\'enregistrement de la décision : ' . $e->getMessage();
             }
         }
     }
@@ -185,44 +198,64 @@ require_once '../../includes/header.php';
 
                         <div class="mb-4">
                             <label class="form-label"><strong>Votre décision finale *</strong></label>
-                            <div class="row">
-                                <div class="col-md-6">
-                                    <div class="form-check p-4 border border-success rounded">
-                                        <input class="form-check-input" type="radio" name="decision" value="approuve" id="approuve" required>
+                            <div class="row g-2">
+                                <div class="col-md-4">
+                                    <div class="form-check p-4 border border-success rounded h-100">
+                                        <input class="form-check-input" type="radio" name="decision" value="approuve" id="approuve" required onchange="sgdiDecision(this.value)">
                                         <label class="form-check-label w-100" for="approuve">
                                             <i class="fas fa-check-double text-success fa-2x d-block mb-2"></i>
                                             <strong class="text-success">APPROUVER</strong><br>
-                                            <small class="text-muted">L'implantation est autorisée et sera publiée au registre public</small>
+                                            <small class="text-muted">L'implantation est autorisée et publiée au registre public</small>
                                         </label>
                                     </div>
                                 </div>
-                                <div class="col-md-6">
-                                    <div class="form-check p-4 border border-danger rounded">
-                                        <input class="form-check-input" type="radio" name="decision" value="rejete" id="rejete">
-                                        <label class="form-check-label w-100" for="rejete">
+                                <div class="col-md-4">
+                                    <div class="form-check p-4 border border-danger rounded h-100">
+                                        <input class="form-check-input" type="radio" name="decision" value="refuse" id="refuse" onchange="sgdiDecision(this.value)">
+                                        <label class="form-check-label w-100" for="refuse">
                                             <i class="fas fa-ban text-danger fa-2x d-block mb-2"></i>
                                             <strong class="text-danger">REFUSER</strong><br>
-                                            <small class="text-muted">L'implantation est refusée définitivement</small>
+                                            <small class="text-muted">L'implantation est refusée définitivement (motif obligatoire)</small>
+                                        </label>
+                                    </div>
+                                </div>
+                                <div class="col-md-4">
+                                    <div class="form-check p-4 border border-warning rounded h-100">
+                                        <input class="form-check-input" type="radio" name="decision" value="renvoi" id="renvoi" onchange="sgdiDecision(this.value)">
+                                        <label class="form-check-label w-100" for="renvoi">
+                                            <i class="fas fa-rotate-left text-warning fa-2x d-block mb-2"></i>
+                                            <strong class="text-warning">RENVOYER</strong><br>
+                                            <small class="text-muted">Retour au Directeur pour complément, sans décision</small>
                                         </label>
                                     </div>
                                 </div>
                             </div>
                         </div>
 
-                        <div class="mb-3">
-                            <label for="reference" class="form-label"><strong>Référence de la décision * </strong></label>
+                        <div class="mb-3" id="bloc-reference">
+                            <label for="reference" class="form-label"><strong>Référence de l'arrêté *</strong></label>
                             <input type="text" class="form-control" id="reference" name="reference"
-                                   placeholder="Ex: N°123/MINEE/CAB/2024 du 05/10/2024"
-                                   required>
+                                   placeholder="Ex: N°123/MINEE/CAB/2024 du 05/10/2024" required>
                             <small class="text-muted">Numéro et date de l'arrêté ministériel</small>
                         </div>
 
                         <div class="mb-4">
-                            <label for="observations" class="form-label"><strong>Observations</strong></label>
+                            <label for="observations" class="form-label"><strong id="libelle-observations">Observations</strong></label>
                             <textarea class="form-control" id="observations" name="observations" rows="4"
-                                      placeholder="Observations ou conditions particulières de la décision..."></textarea>
-                            <small class="text-muted">Optionnel - Conditions particulières, réserves, etc.</small>
+                                      placeholder="Motif du refus, conditions particulières, points à compléter…"></textarea>
+                            <small class="text-muted" id="aide-observations">Conditions particulières, réserves, etc.</small>
                         </div>
+                        <script>
+                        // Référence exigée pour une décision ; motif exigé pour un refus ou un renvoi
+                        function sgdiDecision(v) {
+                            var ref = document.getElementById('reference'), obs = document.getElementById('observations');
+                            document.getElementById('bloc-reference').hidden = (v === 'renvoi');
+                            ref.required = (v !== 'renvoi');
+                            obs.required = (v !== 'approuve');
+                            document.getElementById('libelle-observations').textContent = v === 'approuve' ? 'Observations' : (v === 'refuse' ? 'Motif du refus *' : 'Points à compléter *');
+                            document.getElementById('aide-observations').textContent = v === 'approuve' ? 'Conditions particulières, réserves, etc.' : 'Obligatoire : transmis au Directeur et inscrit à l\'historique.';
+                        }
+                        </script>
 
                         <div class="d-grid gap-2">
                             <button type="submit" class="btn btn-dark btn-lg">

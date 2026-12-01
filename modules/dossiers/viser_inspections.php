@@ -7,7 +7,7 @@ requireRole('chef_service');
 
 $page_title = 'Viser les dossiers inspectés - Chef Service SDTD';
 
-// Récupérer tous les dossiers avec statut 'inspecte' (avec ou sans validation chef commission)
+// Dossiers validés par la commission, en attente du visa Chef de Service (étape 9, visa 1/3)
 $sql = "SELECT d.*,
                i.id as inspection_id,
                i.conforme,
@@ -30,7 +30,7 @@ $sql = "SELECT d.*,
         LEFT JOIN users u_chef ON c.chef_commission_id = u_chef.id
         LEFT JOIN users u_dppg ON c.cadre_dppg_id = u_dppg.id
         LEFT JOIN users u_daj ON c.cadre_daj_id = u_daj.id
-        WHERE d.statut = 'inspecte'
+        WHERE d.statut = 'validation_commission'
         ORDER BY COALESCE(i.date_inspection, d.date_modification) ASC";
 
 $stmt = $pdo->query($sql);
@@ -143,7 +143,7 @@ require_once '../../includes/header.php';
                     <?php if (empty($dossiers)): ?>
                         <div class="alert alert-secondary">
                             <i class="fas fa-check-circle"></i>
-                            <strong>Aucun dossier en attente.</strong> Tous les dossiers inspectés ont été visés.
+                            <strong>Aucun dossier en attente.</strong> Tous les dossiers validés par les commissions ont été visés.
                         </div>
                     <?php else: ?>
                         <div class="table-responsive">

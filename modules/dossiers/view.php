@@ -7,6 +7,7 @@ require_once '../../includes/huitaine_functions.php';
 require_once '../fiche_inspection/functions.php';
 require_once '../../includes/reprise_functions.php';
 require_once '../../includes/avis.php';
+require_once '../../includes/workflow.php';
 
 requireLogin();
 
@@ -79,20 +80,19 @@ require_once '../../includes/header.php';
                 'creer_note_frais' => ['modules/notes_frais/create.php?dossier_id=', 'fa-file-invoice-dollar'],
                 'marquer_autorise' => ['modules/dossiers/marquer_autorise.php?id=', 'fa-circle-check'],
                 'gestion_operationnelle' => ['modules/dossiers/gestion_operationnelle.php?id=', 'fa-gears'],
-                'analyser_dossier' => ['modules/dossiers/analyse_daj.php?id=', 'fa-magnifying-glass'],
+                'analyser_dossier' => ['modules/daj/analyse.php?id=', 'fa-magnifying-glass'],
             ];
             $actions_liens = array_values(array_filter($actions_possibles, function ($a) use ($liens_actions) { return isset($liens_actions[$a['action']]); }));
             // Action du circuit de décision attendue de l'utilisateur à ce stade (mêmes conditions que les pages cibles)
             $action_circuit = null;
-            $inspection_validee = !empty($inspections) && !empty($inspections[0]['valide_par_chef_commission']);
+            // Validation de l'inspection : le président de CETTE commission, quel que soit son rôle de compte
+            // (la page redirige vers la fiche d'inspection quand il n'y a pas de rapport)
+            if ($dossier['statut'] === 'inspecte' && wfEstIntervenant('commission:chef', (int) $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'])) {
+                $action_circuit = ['modules/chef_commission/valider_inspection.php?id=', 'fa-check-double', 'Valider l\'inspection'];
+            }
             switch ($_SESSION['user_role'] . ':' . $dossier['statut']) {
-                case 'chef_service:inspecte':
+                case 'chef_service:validation_commission':
                     $action_circuit = ['modules/dossiers/apposer_visa.php?id=', 'fa-stamp', 'Apposer mon visa (1/3)'];
-                    break;
-                case 'chef_commission:inspecte':
-                    if (!$inspection_validee && !empty($inspections)) {
-                        $action_circuit = ['modules/chef_commission/valider_inspection.php?id=', 'fa-check-double', 'Valider l\'inspection'];
-                    }
                     break;
                 case 'sous_directeur:visa_chef_service':
                     $action_circuit = ['modules/sous_directeur/viser.php?id=', 'fa-stamp', 'Apposer mon visa (2/3)'];

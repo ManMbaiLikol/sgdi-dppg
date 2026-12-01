@@ -4,6 +4,7 @@ require_once '../../includes/auth.php';
 require_once '../dossiers/functions.php';
 require_once 'functions.php';
 require_once '../../includes/avis.php';
+require_once '../../includes/workflow.php';
 
 requireLogin();
 
@@ -28,84 +29,24 @@ if (!$dossier) {
 // Vérifier s'il y a déjà une analyse DAJ
 $analyse_existante = getAnalyseDAJ($dossier_id);
 
-// Traitement du formulaire d'analyse
-if ($_POST) {
-    exigerCSRF();
-    $statut_analyse = $_POST['statut_analyse'];
-    $observations = $_POST['observations'];
-    $documents_manquants = $_POST['documents_manquants'];
-    $recommandations = $_POST['recommandations'];
-
-    if (enregistrerAnalyseDAJ($dossier_id, $_SESSION['user_id'], $statut_analyse, $observations, $documents_manquants, $recommandations)) {
-        // Mettre à jour le statut du dossier si l'analyse est terminée
-        if ($statut_analyse !== 'en_cours') {
-            updateStatutDossier($dossier_id, 'analyse_daj', 'Analyse juridique DAJ terminée');
-        }
-
-        // Récupérer les membres de la commission pour notification
-        $stmt_commission = $pdo->prepare("
-            SELECT chef_commission_id, cadre_dppg_id
-            FROM commissions
-            WHERE dossier_id = ?
-        ");
-        $stmt_commission->execute([$dossier_id]);
-        $commission = $stmt_commission->fetch();
-
-        if ($commission) {
-            // Récupérer aussi le directeur
-            $stmt_directeur = $pdo->prepare("
-                SELECT id, email, nom, prenom
-                FROM users
-                WHERE role = 'directeur' AND actif = 1
-                LIMIT 1
-            ");
-            $stmt_directeur->execute();
-            $directeur = $stmt_directeur->fetch();
-
-            // Récupérer les emails des membres de la commission et du directeur
-            $membres_ids = array_filter([
-                $commission['chef_commission_id'],
-                $commission['cadre_dppg_id'],
-                $directeur['id'] ?? null
-            ]);
-
-            if (!empty($membres_ids)) {
-                $placeholders = implode(',', array_fill(0, count($membres_ids), '?'));
-                $stmt_emails = $pdo->prepare("
-                    SELECT id, email, nom, prenom, role
-                    FROM users
-                    WHERE id IN ($placeholders)
-                ");
-                $stmt_emails->execute($membres_ids);
-                $membres = $stmt_emails->fetchAll();
-
-                // Envoyer notification par email à chaque membre
-                foreach ($membres as $membre) {
-                    if (!empty($membre['email'])) {
-                        $subject = "Analyse DAJ complétée - Dossier " . $dossier['numero'];
-                        $message = "Bonjour " . $membre['prenom'] . " " . $membre['nom'] . ",\n\n";
-                        $message .= "L'analyse DAJ du dossier " . $dossier['numero'] . " a été complétée.\n\n";
-                        $message .= "Demandeur: " . $dossier['nom_demandeur'] . "\n";
-                        $message .= "Statut de l'analyse: " . ucfirst(str_replace('_', ' ', $statut_analyse)) . "\n\n";
-
-                        if (!empty($observations)) {
-                            $message .= "Observations:\n" . substr($observations, 0, 200) . (strlen($observations) > 200 ? '...' : '') . "\n\n";
-                        }
-
-                        $message .= "Consultez le dossier pour plus de détails.\n\n";
-                        $message .= "Cordialement,\nSystème SGDI";
-
-                        mail($membre['email'], $subject, $message, "From: noreply@sgdi.cm");
-                    }
-                }
-            }
-        }
-
-        redirect(url("modules/daj/analyse.php?id=$dossier_id"), 'Analyse enregistrée avec succès', 'success');
-    } else {
-        $error_message = 'Erreur lors de l\'enregistrement de l\'analyse';
-    }
+// Seul le cadre DAJ de la commission de ce dossier peut l'analyser
+if (!wfEstIntervenant('commission:daj', (int) $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'])) {
+    redirect(url('modules/daj/list.php'), 'Ce dossier n\'est pas confié à votre analyse : vous n\'êtes pas le cadre DAJ de sa commission.', 'error');
 }
+
+// Traitement du formulaire d'analyse : enregistrement, puis avancement du dossier par le moteur du circuit
+// (les membres de la commission sont prévenus par notification, voir enregistrerAnalyseDAJ())
+if ($_SERVER['REQUEST_METHOD'] === 'POST') {
+    exigerCSRF();
+    $r = enregistrerAnalyseDAJ($dossier_id, $_SESSION['user_id'],
+        $_POST['statut_analyse'] ?? '', trim($_POST['observations'] ?? ''),
+        trim($_POST['documents_manquants'] ?? ''), trim($_POST['recommandations'] ?? ''));
+    if ($r['ok']) {
+        redirect(url("modules/daj/analyse.php?id=$dossier_id"), $r['message'], 'success');
+    }
+    $error_message = $r['message'];
+}
+
 
 $page_title = 'Analyse Juridique DAJ - Dossier ' . $dossier['numero'];
 require_once '../../includes/header.php';

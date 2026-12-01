@@ -396,7 +396,7 @@ $icone_fa6 = function ($classes) { return trim(str_replace(['fas ', 'fa-map-mark
                                         $url_path = 'modules/dossiers/commission.php?id=' . $dossier['id'];
                                         break;
                                     case 'analyser_dossier':
-                                        $url_path = 'modules/dossiers/analyse_daj.php?id=' . $dossier['id'];
+                                        $url_path = 'modules/daj/analyse.php?id=' . $dossier['id'];
                                         break;
                                     case 'enregistrer_paiement':
                                         $url_path = 'modules/dossiers/paiement.php?id=' . $dossier['id'];
@@ -405,8 +405,10 @@ $icone_fa6 = function ($classes) { return trim(str_replace(['fas ', 'fa-map-mark
                                         $url_path = 'modules/dossiers/inspection.php?id=' . $dossier['id'];
                                         break;
                                     case 'valider_rapport':
+                                        $url_path = 'modules/chef_commission/valider_inspection.php?id=' . $dossier['id'];
+                                        break;
                                     case 'prendre_decision':
-                                        $url_path = 'modules/dossiers/decision.php?id=' . $dossier['id'];
+                                        $url_path = 'modules/ministre/decider.php?id=' . $dossier['id'];
                                         break;
                                     case 'marquer_autorise':
                                         $url_path = 'modules/dossiers/marquer_autorise.php?id=' . $dossier['id'];

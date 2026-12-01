@@ -49,7 +49,7 @@ function sgdiNavigation() {
                 ['fa-money-check-dollar', 'Paiements', 'modules/paiements/list.php'],
             ])];
             $sections[] = ['Circuit de décision', [
-                ['fa-stamp', 'Visas à apposer', 'modules/dossiers/viser_inspections.php', $compter("SELECT COUNT(*) FROM dossiers WHERE statut = 'inspecte'")],
+                ['fa-stamp', 'Visas à apposer', 'modules/dossiers/viser_inspections.php', $compter("SELECT COUNT(*) FROM dossiers WHERE statut = 'validation_commission'")],
             ]];
             $sections[] = ['Gestion', [
                 ['fa-gears', 'Gestion opérationnelle', 'modules/dossiers/list.php?statut=autorise'],
@@ -75,13 +75,6 @@ function sgdiNavigation() {
                 ['fa-clipboard-check', 'Inspections', 'modules/fiche_inspection/list_dossiers.php'],
                 $huitaines,
             ])];
-            break;
-        case 'chef_commission':
-            $sections[] = ['Commission', [
-                ['fa-clipboard-list', 'Mon espace commission', 'modules/chef_commission/dashboard.php'],
-                ['fa-check-double', 'Inspections à valider', 'modules/chef_commission/list.php?statut=inspecte', $compter("SELECT COUNT(*) FROM dossiers WHERE statut = 'inspecte'")],
-                ['fa-users', 'Tous mes dossiers', 'modules/chef_commission/list.php'],
-            ]];
             break;
         case 'sous_directeur':
             $sections[] = ['Circuit de décision', [
@@ -111,6 +104,18 @@ function sgdiNavigation() {
                 ['fa-location-crosshairs', 'Gestion GPS', 'modules/admin_gps/index.php'],
             ]];
             break;
+    }
+
+    // Espace commission : rôle chef_commission OU président d'une commission (Sous-Directeur, Chef de Service…)
+    $uid = (int) ($_SESSION['user_id'] ?? 0);
+    if ($role === 'chef_commission' || $compter("SELECT COUNT(*) FROM commissions WHERE chef_commission_id = $uid") > 0) {
+        $sections[] = ['Commission', [
+            ['fa-clipboard-list', 'Mon espace commission', 'modules/chef_commission/dashboard.php'],
+            ['fa-check-double', 'Inspections à valider', 'modules/chef_commission/list.php?statut=inspecte',
+                $compter("SELECT COUNT(*) FROM dossiers d JOIN commissions c ON c.dossier_id = d.id
+                          WHERE c.chef_commission_id = $uid AND d.statut = 'inspecte'")],
+            ['fa-users', 'Tous mes dossiers', 'modules/chef_commission/list.php'],
+        ]];
     }
 
     $sections[] = ['Référentiels', [['fa-book-open', 'Registre public', 'modules/registre_public/index.php']]];
