@@ -74,7 +74,11 @@ function workflowTransitions() {
             'par' => ['billeteur'],
             'type' => 'avance',
             'condition' => function ($d) {
-                return wfCommission($d['id']) ? null : 'La commission doit être constituée avant le paiement.';
+                if (!wfCommission($d['id'])) {
+                    return 'La commission doit être constituée avant le paiement.';
+                }
+                return wfExiste("SELECT 1 FROM notes_frais WHERE dossier_id = ? AND statut <> 'annulee'", [$d['id']])
+                    ? null : 'La note de frais doit être émise par le Chef de Service avant le paiement.';
             },
             'notifier' => ['commission:chef', 'commission:dppg', 'commission:daj', 'chef_service'],
         ],
@@ -360,6 +364,169 @@ function wfUtilisateursIntervenant($intervenant, $dossier_id) {
 function wfStatutCible(array $transition, array $dossier) {
     $vers = $transition['vers'];
     return is_string($vers) && !function_exists($vers) ? $vers : call_user_func($vers, $dossier);
+}
+
+/**
+ * Page où se fait une action du circuit : [chemin + paramètre id, icône].
+ * Plusieurs actions d'une même étape (viser / renvoyer) partagent la même page.
+ */
+function wfPageAction($code) {
+    $pages = [
+        'enregistrer_paiement' => ['modules/dossiers/paiement.php?id=', 'fa-money-bill'],
+        'enregistrer_paiement_anticipe' => ['modules/dossiers/paiement.php?id=', 'fa-money-bill'],
+        'terminer_analyse_daj' => ['modules/daj/analyse.php?id=', 'fa-gavel'],
+        'soumettre_inspection' => ['modules/fiche_inspection/edit.php?dossier_id=', 'fa-clipboard-check'],
+        'valider_inspection' => ['modules/chef_commission/valider_inspection.php?id=', 'fa-check-double'],
+        'renvoyer_inspection' => ['modules/chef_commission/valider_inspection.php?id=', 'fa-check-double'],
+        'visa_chef_service' => ['modules/dossiers/apposer_visa.php?id=', 'fa-stamp'],
+        'renvoi_chef_service' => ['modules/dossiers/apposer_visa.php?id=', 'fa-stamp'],
+        'visa_sous_directeur' => ['modules/sous_directeur/viser.php?id=', 'fa-stamp'],
+        'renvoi_sous_directeur' => ['modules/sous_directeur/viser.php?id=', 'fa-stamp'],
+        'visa_directeur' => ['modules/directeur/viser.php?id=', 'fa-stamp'],
+        'renvoi_directeur' => ['modules/directeur/viser.php?id=', 'fa-stamp'],
+        'renvoi_directeur_chef_service' => ['modules/directeur/viser.php?id=', 'fa-stamp'],
+        'decision_approuver' => ['modules/ministre/decider.php?id=', 'fa-gavel'],
+        'decision_refuser' => ['modules/ministre/decider.php?id=', 'fa-gavel'],
+        'renvoi_cabinet' => ['modules/ministre/decider.php?id=', 'fa-gavel'],
+        'ouvrir_huitaine' => ['modules/huitaine/creer.php?id=', 'fa-hourglass-half'],
+    ];
+    return $pages[$code] ?? null;
+}
+
+/** Libellé lisible d'un intervenant, avec le nom de la personne quand il est unique. */
+function wfLibelleIntervenant($intervenant, $dossier_id) {
+    global $pdo;
+    $libelles = [
+        'commission:chef' => 'le chef de commission', 'commission:dppg' => 'l\'inspecteur (cadre DPPG)',
+        'commission:daj' => 'le cadre DAJ', 'chef_service' => 'le Chef de Service', 'sous_directeur' => 'le Sous-Directeur',
+        'directeur' => 'le Directeur', 'cabinet' => 'le Cabinet du Ministre', 'billeteur' => 'le Billeteur',
+    ];
+    $libelle = $libelles[$intervenant] ?? $intervenant;
+    $ids = wfUtilisateursIntervenant($intervenant, $dossier_id);
+    if (count($ids) === 1) {
+        $stmt = $pdo->prepare("SELECT CONCAT(prenom, ' ', nom) FROM users WHERE id = ?");
+        $stmt->execute([$ids[0]]);
+        if ($nom = $stmt->fetchColumn()) {
+            $libelle .= ' (' . $nom . ')';
+        }
+    }
+    return $libelle;
+}
+
+/**
+ * Qui doit agir maintenant sur le dossier, et pour quoi faire.
+ * @return array liste de ['qui' => libellé, 'quoi' => action attendue, 'intervenant' => code ou null,
+ *               'page' => chemin de la page où agir (paramètre id inclus) ou null] — vide si l'instruction est close
+ */
+function wfQuiDoitAgir(array $dossier) {
+    global $pdo;
+    $statut = $dossier['statut'];
+    $id = (int) $dossier['id'];
+    $attente_de = function ($intervenant, $quoi, $page = null, $qui = null) use ($id) {
+        return ['qui' => $qui ?? wfLibelleIntervenant($intervenant, $id), 'quoi' => $quoi, 'intervenant' => $intervenant, 'page' => $page];
+    };
+
+    // Avant paiement : commission, puis note de frais, puis paiement
+    if (in_array($statut, WF_STATUTS_AVANT_PAIEMENT, true)) {
+        if (!wfCommission($id)) {
+            return [$attente_de('chef_service', 'constituer la commission (3 membres)', 'modules/dossiers/commission.php?id=')];
+        }
+        if (!wfExiste("SELECT 1 FROM notes_frais WHERE dossier_id = ? AND statut <> 'annulee'", [$id])) {
+            return [$attente_de('chef_service', 'émettre la note de frais', 'modules/notes_frais/create.php?dossier_id=')];
+        }
+        return [$attente_de('billeteur', 'enregistrer le paiement du demandeur', 'modules/dossiers/paiement.php?id=')];
+    }
+    if ($statut === 'en_huitaine') {
+        $stmt = $pdo->prepare("SELECT date_limite FROM huitaine WHERE dossier_id = ? AND statut = 'en_cours' ORDER BY id DESC LIMIT 1");
+        $stmt->execute([$id]);
+        $limite = $stmt->fetchColumn();
+        return [$attente_de(null, 'régulariser les pièces' . ($limite ? ' avant le ' . date('d/m/Y à H:i', strtotime($limite)) : '')
+                 . ' (sinon rejet automatique)', null, 'le demandeur')];
+    }
+
+    // Instruction : l'étape d'avancement attendue au statut actuel (les renvois sont des options, pas l'attente)
+    $attente = [];
+    foreach (workflowTransitions() as $code => $t) {
+        if (!in_array($statut, $t['depuis'], true) || !in_array($t['type'], ['avance', 'decision'], true)
+            || in_array('systeme', $t['par'], true) || $code === 'enregistrer_paiement_anticipe') {
+            continue;
+        }
+        // Inspection et analyse DAJ en parallèle : l'analyse déjà transmise n'est plus attendue
+        if ($code === 'terminer_analyse_daj' && wfExiste("SELECT 1 FROM analyses_daj WHERE dossier_id = ? AND statut_analyse <> 'en_cours'", [$id])) {
+            continue;
+        }
+        $page = wfPageAction($code);
+        foreach ($t['par'] as $intervenant) {
+            $attente[$intervenant . $code] = $attente_de($intervenant, lcfirst($t['libelle']), $page[0] ?? null);
+        }
+    }
+    // Inspecté sans analyse DAJ transmise : la validation attend aussi la DAJ
+    if ($statut === 'inspecte' && !wfExiste("SELECT 1 FROM analyses_daj WHERE dossier_id = ? AND statut_analyse <> 'en_cours'", [$id])) {
+        $attente = ['daj' => $attente_de('commission:daj', 'transmettre l\'analyse juridique (préalable à la validation)', 'modules/daj/analyse.php?id=')] + $attente;
+    }
+    return array_values($attente);
+}
+
+/* -------------------------------------------------------------------------
+ * Visa en lot
+ * Les cases des lignes sont rattachées au formulaire par l'attribut HTML « form » :
+ * le tableau n'a pas à être dans le formulaire (pas de formulaires imbriqués).
+ * ------------------------------------------------------------------------- */
+
+/** Visa que chaque rôle peut apposer en lot. */
+const WF_VISA_EN_LOT = [
+    'chef_service' => 'visa_chef_service',
+    'sous_directeur' => 'visa_sous_directeur',
+    'directeur' => 'visa_directeur',
+];
+
+/** Barre d'action du visa en lot, à placer au-dessus du tableau. */
+function wfLotFormulaire($form_id, $libelle_bouton = 'Viser la sélection') {
+    $h = function ($s) { return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8'); };
+    $js = "(function(f){var c=document.querySelectorAll('input[form=\"'+f.id+'\"][name=\"ids[]\"]:checked').length;"
+        . "f.querySelector('[data-lot-compte]').textContent=c;f.querySelector('[data-lot-bouton]').disabled=!c;})"
+        . "(document.getElementById('" . $form_id . "'))";
+    return '<form id="' . $h($form_id) . '" method="post" action="' . $h(url('modules/dossiers/viser_lot.php')) . '"'
+         . ' class="d-flex flex-wrap gap-2 align-items-center mb-3 p-2 border rounded"'
+         . ' onsubmit="var n=this.querySelector(\'[data-lot-compte]\').textContent;return confirm(\'Apposer votre visa sur \'+n+\' dossier(s) ? Chacun sera transmis à l\\\'étape suivante.\');">'
+         . '<input type="hidden" name="csrf_token" value="' . $h(generateCSRFToken()) . '">'
+         . '<input type="hidden" name="retour" value="' . $h($_SERVER['REQUEST_URI'] ?? '') . '">'
+         . '<span class="small text-nowrap"><i class="fas fa-layer-group me-1" aria-hidden="true"></i>'
+         . '<strong data-lot-compte>0</strong> dossier(s) sélectionné(s)</span>'
+         . '<input type="text" name="observations" maxlength="1000" class="form-control form-control-sm" style="max-width:22rem"'
+         . ' placeholder="Observation commune (facultative)" aria-label="Observation commune aux dossiers visés">'
+         . '<button type="submit" class="btn btn-primary btn-sm" data-lot-bouton disabled>'
+         . '<i class="fas fa-stamp me-1" aria-hidden="true"></i>' . $h($libelle_bouton) . '</button>'
+         . '<span class="small text-muted">Pour renvoyer un dossier, ouvrez-le : le renvoi exige un motif propre.</span>'
+         . '</form><script>document.addEventListener("change",function(e){if(e.target.form&&e.target.form.id==="' . $form_id . '"){' . $js . '}});</script>';
+}
+
+/** Case à cocher d'une ligne. */
+function wfLotCase($form_id, $dossier_id, $numero) {
+    return '<input type="checkbox" class="form-check-input" name="ids[]" value="' . (int) $dossier_id . '" form="'
+         . htmlspecialchars($form_id, ENT_QUOTES, 'UTF-8') . '" aria-label="Sélectionner le dossier '
+         . htmlspecialchars($numero, ENT_QUOTES, 'UTF-8') . '">';
+}
+
+/** Case « tout sélectionner », pour l'en-tête du tableau. */
+function wfLotCaseTout($form_id) {
+    $id = htmlspecialchars($form_id, ENT_QUOTES, 'UTF-8');
+    return '<input type="checkbox" class="form-check-input" aria-label="Tout sélectionner" onchange="'
+         . "document.querySelectorAll('input[form=&quot;" . $id . "&quot;][name=&quot;ids[]&quot;]').forEach(function(c){c.checked=this.checked;c.dispatchEvent(new Event('change',{bubbles:true}));},this);"
+         . '">';
+}
+
+/** Première lettre en majuscule, accents compris (ucfirst() ignore « é »). */
+function wfMajuscule($texte) {
+    return mb_strtoupper(mb_substr($texte, 0, 1)) . mb_substr($texte, 1);
+}
+
+/** Date depuis laquelle le dossier est à son statut actuel (dernier changement tracé), ou null. */
+function wfDepuisQuand(array $dossier) {
+    global $pdo;
+    $stmt = $pdo->prepare('SELECT MAX(date_action) FROM historique WHERE dossier_id = ? AND nouveau_statut = ?');
+    $stmt->execute([(int) $dossier['id'], $dossier['statut']]);
+    return $stmt->fetchColumn() ?: ($dossier['date_modification'] ?? null);
 }
 
 /** L'utilisateur préside-t-il au moins une commission (quel que soit son rôle de compte) ? */

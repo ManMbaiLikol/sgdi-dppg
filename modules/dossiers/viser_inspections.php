@@ -2,6 +2,7 @@
 // Viser les dossiers inspectés - Chef Service SDTD
 require_once '../../includes/auth.php';
 require_once 'functions.php';
+require_once '../../includes/workflow.php';
 
 requireRole('chef_service');
 
@@ -146,10 +147,12 @@ require_once '../../includes/header.php';
                             <strong>Aucun dossier en attente.</strong> Tous les dossiers validés par les commissions ont été visés.
                         </div>
                     <?php else: ?>
+                        <?php echo wfLotFormulaire('visa-lot'); ?>
                         <div class="table-responsive">
                             <table class="table table-hover table-striped">
                                 <thead class="table-warning">
                                     <tr>
+                                        <th width="32"><?php echo wfLotCaseTout('visa-lot'); ?></th>
                                         <th width="120">Numéro</th>
                                         <th>Type</th>
                                         <th>Demandeur</th>
@@ -170,6 +173,7 @@ require_once '../../includes/header.php';
                                     }
                                     ?>
                                     <tr class="<?php echo $urgence_class; ?>">
+                                        <td><?php echo wfLotCase('visa-lot', $dossier['id'], $dossier['numero']); ?></td>
                                         <td>
                                             <strong class="text-primary">
                                                 <?php echo sanitize($dossier['numero']); ?>

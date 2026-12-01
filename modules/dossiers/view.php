@@ -84,25 +84,23 @@ require_once '../../includes/header.php';
             ];
             $actions_liens = array_values(array_filter($actions_possibles, function ($a) use ($liens_actions) { return isset($liens_actions[$a['action']]); }));
             // Action du circuit de décision attendue de l'utilisateur à ce stade (mêmes conditions que les pages cibles)
+            // Ce que le moteur du circuit permet à cet utilisateur sur ce dossier (droits liés au dossier :
+            // président, inspecteur, DAJ de SA commission). Le bouton principal est la première action
+            // d'avancement possible ; les renvois se choisissent sur la même page.
+            $dossier_wf = ['id' => (int) $dossier_id, 'statut' => $dossier['statut'], 'date_modification' => $dossier['date_modification'] ?? null];
+            $wf_actions = transitionsDisponibles($dossier_wf, $_SESSION['user_id'], $_SESSION['user_role']);
             $action_circuit = null;
-            // Validation de l'inspection : le président de CETTE commission, quel que soit son rôle de compte
-            // (la page redirige vers la fiche d'inspection quand il n'y a pas de rapport)
-            if ($dossier['statut'] === 'inspecte' && wfEstIntervenant('commission:chef', (int) $dossier_id, $_SESSION['user_id'], $_SESSION['user_role'])) {
-                $action_circuit = ['modules/chef_commission/valider_inspection.php?id=', 'fa-check-double', 'Valider l\'inspection'];
+            foreach ($wf_actions as $code => $a) {
+                if (!$a['bloque'] && in_array($a['transition']['type'], ['avance', 'decision'], true) && ($page = wfPageAction($code))) {
+                    $action_circuit = [$page[0], $page[1], $a['transition']['libelle']];
+                    break;
+                }
             }
-            switch ($_SESSION['user_role'] . ':' . $dossier['statut']) {
-                case 'chef_service:validation_commission':
-                    $action_circuit = ['modules/dossiers/apposer_visa.php?id=', 'fa-stamp', 'Apposer mon visa (1/3)'];
-                    break;
-                case 'sous_directeur:visa_chef_service':
-                    $action_circuit = ['modules/sous_directeur/viser.php?id=', 'fa-stamp', 'Apposer mon visa (2/3)'];
-                    break;
-                case 'directeur:visa_sous_directeur':
-                    $action_circuit = ['modules/directeur/viser.php?id=', 'fa-stamp', 'Viser et transmettre (3/3)'];
-                    break;
-                case 'cabinet:visa_directeur':
-                    $action_circuit = ['modules/ministre/decider.php?id=', 'fa-gavel', 'Prendre la décision'];
-                    break;
+            // Pas de doublon entre le bouton du circuit et les actions du menu qui mènent à la même page
+            if ($action_circuit) {
+                $actions_liens = array_values(array_filter($actions_liens, function ($a) use ($liens_actions, $action_circuit) {
+                    return $liens_actions[$a['action']][0] !== $action_circuit[0];
+                }));
             }
             // Le bouton principal est l'action du circuit si elle existe, sinon la première action du dossier
             $action_principale = $action_circuit ? null : ($actions_liens[0] ?? null);
@@ -613,6 +611,87 @@ require_once '../../includes/header.php';
 
                 <!-- Sidebar avec infos complémentaires -->
                 <div class="col-lg-4">
+                    <!-- Où en est ce dossier : étape, ancienneté, ce que l'utilisateur peut faire ou qui doit agir -->
+                    <?php
+                    $statuts_clos = ['autorise', 'rejete', 'historique_autorise', 'repris', 'ferme', 'suspendu'];
+                    $instruction_close = in_array($dossier['statut'], $statuts_clos, true);
+                    $depuis = $instruction_close ? null : wfDepuisQuand($dossier_wf);
+                    $jours = $depuis ? (int) floor((time() - strtotime($depuis)) / 86400) : null;
+                    // Actions de l'utilisateur, regroupées par page (viser / renvoyer se font au même endroit)
+                    $groupes = [];
+                    foreach ($wf_actions as $code => $a) {
+                        if ($code === 'ouvrir_huitaine' || !($page = wfPageAction($code))) {
+                            continue;
+                        }
+                        $groupes[$page[0]]['icone'] = $page[1];
+                        if ($a['bloque']) {
+                            $groupes[$page[0]]['blocages'][] = $a['bloque'];
+                        } else {
+                            $groupes[$page[0]]['possible'] = true;
+                            $groupes[$page[0]]['libelles'][] = $a['transition']['libelle'];
+                        }
+                    }
+                    // Ce qui est attendu : ce qui revient à l'utilisateur devient un bouton, le reste « En attente de »
+                    $en_attente_de = [];
+                    foreach ($instruction_close ? [] : wfQuiDoitAgir($dossier_wf) as $attente) {
+                        $le_concerne = $attente['intervenant'] && wfEstIntervenant($attente['intervenant'], (int) $dossier_id, $_SESSION['user_id'], $_SESSION['user_role']);
+                        if (!$le_concerne) {
+                            $en_attente_de[] = $attente;
+                        } elseif ($attente['page'] && empty($groupes[$attente['page']]['possible'])) {
+                            $groupes[$attente['page']] = ['icone' => 'fa-arrow-right', 'possible' => true, 'libelles' => [wfMajuscule($attente['quoi'])]];
+                        }
+                    }
+                    ?>
+                    <div class="card mb-4" id="etape">
+                        <div class="card-header">
+                            <h6 class="card-title mb-0"><i class="fas fa-route me-1" aria-hidden="true"></i> Où en est ce dossier</h6>
+                        </div>
+                        <div class="card-body">
+                            <p class="mb-2">
+                                <?php echo uiStatutBadge($dossier['statut']); ?>
+                                <?php if ($depuis): ?>
+                                <span class="small text-muted d-block mt-1">
+                                    Depuis le <?php echo date('d/m/Y', strtotime($depuis)); ?>
+                                    (<?php echo $jours === 0 ? 'aujourd\'hui' : ($jours === 1 ? '1 jour' : $jours . ' jours'); ?>)
+                                </span>
+                                <?php endif; ?>
+                            </p>
+
+                            <?php if ($instruction_close): ?>
+                                <p class="small text-muted mb-0">L'instruction de ce dossier est close.</p>
+                            <?php endif; ?>
+                            <?php
+                            $possibles = array_filter($groupes, function ($g) { return !empty($g['possible']); });
+                            // Action bloquée : on n'en donne la raison que si « En attente de » ne l'explique pas déjà
+                            $blocage = null;
+                            if (!$possibles && !$en_attente_de) {
+                                foreach ($groupes as $g) {
+                                    if (!empty($g['blocages'])) { $blocage = $g['blocages'][0]; break; }
+                                }
+                            }
+                            ?>
+                            <?php if ($possibles): ?>
+                                <div class="small fw-semibold mb-2">À vous d'agir</div>
+                                <?php foreach ($possibles as $chemin => $g): ?>
+                                    <a class="btn btn-primary btn-sm w-100 text-start mb-2" href="<?php echo url($chemin . (int) $dossier_id); ?>">
+                                        <i class="fas <?php echo $g['icone']; ?> me-1" aria-hidden="true"></i>
+                                        <?php echo sanitize(implode(' · ', $g['libelles'])); ?>
+                                    </a>
+                                <?php endforeach; ?>
+                            <?php elseif ($blocage): ?>
+                                <p class="small text-muted mb-2"><i class="fas fa-lock me-1" aria-hidden="true"></i><?php echo sanitize($blocage); ?></p>
+                            <?php endif; ?>
+                            <?php if ($en_attente_de): ?>
+                                <div class="small fw-semibold mb-1<?php echo $possibles ? ' mt-2' : ''; ?>">En attente de</div>
+                                <ul class="small mb-0 ps-3">
+                                    <?php foreach ($en_attente_de as $attente): ?>
+                                    <li><?php echo sanitize(wfMajuscule($attente['qui'])); ?> : <?php echo sanitize($attente['quoi']); ?></li>
+                                    <?php endforeach; ?>
+                                </ul>
+                            <?php endif; ?>
+                        </div>
+                    </div>
+
                     <!-- Avis échangés entre intervenants -->
                     <?php echo avisBloc($dossier_id); ?>
 

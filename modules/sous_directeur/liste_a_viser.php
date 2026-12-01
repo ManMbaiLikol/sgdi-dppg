@@ -2,6 +2,7 @@
 // Liste des dossiers à viser - Sous-Directeur SDTD
 require_once '../../includes/auth.php';
 require_once '../../modules/dossiers/functions.php';
+require_once '../../includes/workflow.php';
 
 requireRole('sous_directeur');
 
@@ -95,10 +96,12 @@ require_once '../../includes/header.php';
                             Tous les dossiers sont à jour.
                         </div>
                     <?php else: ?>
+                        <?php echo wfLotFormulaire('visa-lot'); ?>
                         <div class="table-responsive">
                             <table class="table table-hover table-striped">
                                 <thead class="table-warning">
                                     <tr>
+                                        <th width="32"><?php echo wfLotCaseTout('visa-lot'); ?></th>
                                         <th width="120">Numéro</th>
                                         <th>Type d'infrastructure</th>
                                         <th>Demandeur</th>
@@ -118,6 +121,7 @@ require_once '../../includes/header.php';
                                     $urgence_class = $jours_attente > 7 ? 'table-danger' : ($jours_attente > 3 ? 'table-warning' : '');
                                     ?>
                                     <tr class="<?php echo $urgence_class; ?>">
+                                        <td><?php echo wfLotCase('visa-lot', $dossier['id'], $dossier['numero']); ?></td>
                                         <td>
                                             <strong class="text-primary">
                                                 <?php echo sanitize($dossier['numero']); ?>

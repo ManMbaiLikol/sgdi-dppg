@@ -2,6 +2,7 @@
 // Dashboard Directeur - Circuit de visa final
 require_once '../../includes/auth.php';
 require_once '../../modules/dossiers/functions.php';
+require_once '../../includes/workflow.php';
 
 requireRole('directeur');
 
@@ -74,14 +75,16 @@ echo uiBandeauAccueil(
 );
 
 // Tableau commun aux deux listes de dossiers de cette page
-$tableau = function (array $liste, $avec_createur, $action) {
+// $lot : identifiant du formulaire de visa en lot (ajoute une colonne de sélection), ou null
+$tableau = function (array $liste, $avec_createur, $action, $lot = null) {
     ob_start(); ?>
     <div class="table-responsive">
         <table class="table table-sgdi table-hover table-stack">
-            <thead><tr><th>N° dossier</th><th>Infrastructure</th><th>Demandeur</th><th>Localisation</th><th>Déposé le</th><?php if ($avec_createur): ?><th>Créé par</th><?php endif; ?><th class="text-end"><span class="visually-hidden">Action</span></th></tr></thead>
+            <thead><tr><?php if ($lot): ?><th style="width:32px"><?php echo wfLotCaseTout($lot); ?></th><?php endif; ?><th>N° dossier</th><th>Infrastructure</th><th>Demandeur</th><th>Localisation</th><th>Déposé le</th><?php if ($avec_createur): ?><th>Créé par</th><?php endif; ?><th class="text-end"><span class="visually-hidden">Action</span></th></tr></thead>
             <tbody>
                 <?php foreach ($liste as $d): ?>
                 <tr>
+                    <?php if ($lot): ?><td data-label="Sélection"><?php echo wfLotCase($lot, $d['id'], $d['numero']); ?></td><?php endif; ?>
                     <td data-label="N° dossier"><a class="cell-main mono" href="<?php echo url('modules/dossiers/view.php?id=' . (int) $d['id']); ?>"><?php echo sanitize($d['numero']); ?></a></td>
                     <td data-label="Infrastructure"><?php echo sanitize(getTypeLabel($d['type_infrastructure'], $d['sous_type'])); ?></td>
                     <td data-label="Demandeur"><?php echo sanitize($d['nom_demandeur']); ?></td>
@@ -131,9 +134,10 @@ $tableau = function (array $liste, $avec_createur, $action) {
     <?php if (empty($dossiers)): ?>
         <?php echo uiEmptyState('Aucun dossier en attente de votre visa', '', 'fa-circle-check'); ?>
     <?php else: ?>
+        <div class="px-3 pt-3"><?php echo wfLotFormulaire('visa-lot', 'Viser et transmettre au Ministre'); ?></div>
         <?php echo $tableau($dossiers, true, function ($d) {
             return '<a class="btn btn-sm btn-primary" href="' . url('modules/directeur/viser.php?id=' . (int) $d['id']) . '"><i class="fas fa-stamp"></i> Viser</a>';
-        }); ?>
+        }, 'visa-lot'); ?>
     <?php endif; ?>
 </div>
 
