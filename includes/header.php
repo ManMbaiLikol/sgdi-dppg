@@ -30,7 +30,7 @@ function sgdiNavigation() {
     }
     // Avis échangés entre intervenants (0 si la table n'existe pas encore)
     $avis_non_lus = $compter('SELECT COUNT(*) FROM avis_destinataires WHERE lu_le IS NULL AND user_id = ' . (int) ($_SESSION['user_id'] ?? 0));
-    if (in_array($role, ['cadre_dppg', 'cadre_daj', 'chef_commission', 'chef_service', 'sous_directeur'], true) || $avis_non_lus > 0) {
+    if (in_array($role, ['cadre_dppg', 'cadre_daj', 'chef_commission', 'chef_service', 'sous_directeur', 'directeur', 'cabinet'], true) || $avis_non_lus > 0) {
         $principal[] = ['fa-comments', 'Mes avis', 'modules/dossiers/avis.php', $avis_non_lus];
     }
     $sections = [['Principal', $principal]];

@@ -2,10 +2,18 @@
 /**
  * SGDI - Avis sur un dossier
  *
- * Les intervenants (inspecteur, DAJ, chef de commission, Chef de Service,
- * Sous-Directeur) peuvent adresser un avis écrit sur un dossier aux
- * destinataires de leur choix, en priorité ceux qui instruisent le dossier
- * (inspecteur et cadre DAJ de la commission).
+ * Règles de communication (validées en décembre 2026) :
+ *   1. Avis descendant : un supérieur écrit librement à ceux qui sont en dessous de lui
+ *      parmi les personnes ayant accès au dossier.
+ *   2. Entre pairs de la commission : l'inspecteur et le cadre DAJ du dossier s'écrivent librement.
+ *   3. Remontée : on répond toujours à un avis reçu ; pour prendre l'initiative vers le haut,
+ *      seul un « signalement » motivé au supérieur DIRECT sur ce dossier est possible
+ *      (pas de saut de niveau). Le N+1 filtre et transmet plus haut s'il le juge utile.
+ *
+ * Hiérarchie sur un dossier (le niveau dépend aussi de la fonction tenue dans la commission) :
+ *   Cabinet (6) > Directeur (5) > Sous-Directeur (4) > Chef de Service (3)
+ *   > chef de la commission du dossier (2) > inspecteur et cadre DAJ du dossier (1).
+ * Le Billeteur n'a pas de niveau, sauf s'il préside la commission du dossier.
  *
  * Un avis n'est visible que de son auteur et de ses destinataires.
  * Chaque destinataire reçoit une notification (in-app et e-mail si activé).
@@ -14,26 +22,47 @@
 require_once __DIR__ . '/../config/database.php';
 require_once __DIR__ . '/functions.php';
 
-/** Rôles de compte autorisés à rédiger un avis. */
-const AVIS_ROLES_AUTEURS = ['cadre_dppg', 'cadre_daj', 'chef_commission', 'chef_service', 'sous_directeur'];
+/** Niveau hiérarchique attaché au rôle de compte. */
+const AVIS_NIVEAUX_ROLES = ['cabinet' => 6, 'directeur' => 5, 'sous_directeur' => 4, 'chef_service' => 3];
 
-/** Crée les tables au premier usage (aucune commande à lancer en production). */
+/** Rôle de compte qui occupe chaque niveau au-dessus du chef de commission. */
+const AVIS_ROLE_DU_NIVEAU = [3 => 'chef_service', 4 => 'sous_directeur', 5 => 'directeur', 6 => 'cabinet'];
+
+/** Motifs d'un signalement au supérieur. */
+const AVIS_MOTIFS_SIGNALEMENT = [
+    'anomalie_terrain' => 'Anomalie constatée sur le terrain',
+    'piece' => 'Pièce douteuse ou manquante',
+    'arbitrage' => 'Besoin d\'arbitrage',
+    'autre' => 'Autre',
+];
+
+/** Crée ou met à niveau les tables au premier usage (aucune commande à lancer en production). */
 function avisInstallerTables() {
     global $pdo;
     static $fait = false;
     if ($fait) {
         return;
     }
-    // Un CREATE TABLE, même « IF NOT EXISTS », valide implicitement toute transaction
-    // en cours : on ne le lance que si une table manque réellement.
+    // Un CREATE/ALTER TABLE valide implicitement toute transaction en cours :
+    // on ne le lance que si c'est réellement nécessaire, et jamais pendant une transaction.
     $existantes = $pdo->query("SHOW TABLES LIKE 'avis\\_%'")->fetchAll(PDO::FETCH_COLUMN);
     if (in_array('avis_dossier', $existantes, true) && in_array('avis_destinataires', $existantes, true)) {
-        // Mise à niveau : colonne parent_id (réponses rattachées à l'avis d'origine)
-        if (!$pdo->query("SHOW COLUMNS FROM avis_dossier LIKE 'parent_id'")->fetchColumn()) {
+        $colonnes = $pdo->query("SHOW COLUMNS FROM avis_dossier")->fetchAll(PDO::FETCH_COLUMN);
+        $ajouts = [];
+        if (!in_array('parent_id', $colonnes, true)) {
+            $ajouts[] = "ADD COLUMN parent_id INT NULL AFTER dossier_id, ADD INDEX idx_avis_parent (parent_id)";
+        }
+        if (!in_array('nature', $colonnes, true)) {
+            $ajouts[] = "ADD COLUMN nature ENUM('avis','signalement') NOT NULL DEFAULT 'avis' AFTER auteur_id";
+        }
+        if (!in_array('motif', $colonnes, true)) {
+            $ajouts[] = "ADD COLUMN motif VARCHAR(30) NULL AFTER nature";
+        }
+        if ($ajouts) {
             if ($pdo->inTransaction()) {
                 throw new RuntimeException('Table des avis à mettre à niveau : impossible pendant une transaction.');
             }
-            $pdo->exec("ALTER TABLE avis_dossier ADD COLUMN parent_id INT NULL AFTER dossier_id, ADD INDEX idx_avis_parent (parent_id)");
+            $pdo->exec('ALTER TABLE avis_dossier ' . implode(', ', $ajouts));
         }
         $fait = true;
         return;
@@ -46,6 +75,8 @@ function avisInstallerTables() {
         dossier_id INT NOT NULL,
         parent_id INT NULL,
         auteur_id INT NOT NULL,
+        nature ENUM('avis','signalement') NOT NULL DEFAULT 'avis',
+        motif VARCHAR(30) NULL,
         message TEXT NOT NULL,
         date_creation DATETIME NOT NULL DEFAULT CURRENT_TIMESTAMP,
         INDEX idx_avis_dossier (dossier_id, date_creation),
@@ -63,6 +94,10 @@ function avisInstallerTables() {
     $fait = true;
 }
 
+/* -------------------------------------------------------------------------
+ * Hiérarchie
+ * ------------------------------------------------------------------------- */
+
 /** Membres de la commission du dossier (ou null). */
 function avisCommission($dossier_id) {
     global $pdo;
@@ -71,26 +106,54 @@ function avisCommission($dossier_id) {
     return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
 }
 
-/**
- * L'utilisateur peut-il rédiger un avis sur ce dossier ?
- * Chef de Service et Sous-Directeur : sur tout dossier.
- * Inspecteur, DAJ, chef de commission : sur les dossiers de leur commission
- * (le chef de commission est reconnu quel que soit son rôle de compte).
- */
-function avisPeutEcrire($dossier_id, $user_id, $role) {
-    if (in_array($role, ['chef_service', 'sous_directeur'], true)) {
-        return true;
-    }
-    $c = avisCommission($dossier_id);
-    if (!$c) {
-        return false;
-    }
-    return in_array((int) $user_id, array_map('intval', $c), true)
-        && (in_array($role, AVIS_ROLES_AUTEURS, true) || (int) $c['chef_commission_id'] === (int) $user_id);
+/** Utilisateur actif (id, nom, prénom, rôle) ou null. */
+function avisUtilisateur($user_id) {
+    global $pdo;
+    $stmt = $pdo->prepare('SELECT id, nom, prenom, role FROM users WHERE id = ? AND actif = 1');
+    $stmt->execute([(int) $user_id]);
+    return $stmt->fetch(PDO::FETCH_ASSOC) ?: null;
 }
 
-/** Libellé d'un rôle de compte, pour la liste des destinataires. */
-function avisLibelleRole($role) {
+/**
+ * Niveau hiérarchique d'un utilisateur sur un dossier, ou null s'il est hors circuit.
+ * On retient le plus élevé entre le rôle de compte et la fonction tenue dans la commission
+ * (un Sous-Directeur qui préside la commission reste au niveau 4).
+ */
+function avisNiveau($dossier_id, $user_id, $role) {
+    $niveau = AVIS_NIVEAUX_ROLES[$role] ?? null;
+    $c = avisCommission($dossier_id);
+    if ($c) {
+        if ((int) $c['chef_commission_id'] === (int) $user_id) {
+            $niveau = max($niveau ?? 0, 2);
+        } elseif (in_array((int) $user_id, [(int) $c['cadre_dppg_id'], (int) $c['cadre_daj_id']], true)) {
+            $niveau = max($niveau ?? 0, 1);
+        }
+    }
+    return $niveau;
+}
+
+/** Les deux utilisateurs sont-ils l'inspecteur et le cadre DAJ de la commission du dossier ? */
+function avisSontPairs($dossier_id, $a, $b) {
+    $c = avisCommission($dossier_id);
+    if (!$c || (int) $a === (int) $b) {
+        return false;
+    }
+    $cadres = [(int) $c['cadre_dppg_id'], (int) $c['cadre_daj_id']];
+    return in_array((int) $a, $cadres, true) && in_array((int) $b, $cadres, true);
+}
+
+/** Fonction affichée à côté du nom : fonction dans la commission, sinon rôle de compte. */
+function avisFonction($dossier_id, $user_id, $role) {
+    $c = avisCommission($dossier_id);
+    $f = [];
+    if ($c) {
+        if ((int) $c['cadre_dppg_id'] === (int) $user_id) $f[] = 'Inspecteur (cadre DPPG)';
+        if ((int) $c['cadre_daj_id'] === (int) $user_id) $f[] = 'Cadre DAJ';
+        if ((int) $c['chef_commission_id'] === (int) $user_id) $f[] = 'Chef de commission';
+    }
+    if ($f) {
+        return implode(' · ', $f);
+    }
     $libelles = [
         'chef_service' => 'Chef de Service', 'sous_directeur' => 'Sous-Directeur', 'directeur' => 'Directeur',
         'cabinet' => 'Cabinet du Ministre', 'cadre_dppg' => 'Cadre DPPG', 'cadre_daj' => 'Cadre DAJ',
@@ -100,9 +163,8 @@ function avisLibelleRole($role) {
 }
 
 /**
- * Destinataires possibles : les utilisateurs actifs qui ont accès au dossier,
- * selon la règle d'accès de la fiche dossier (canAccessDossier). Leur fonction dans
- * la commission du dossier est indiquée en priorité. L'administrateur n'est pas proposé.
+ * Destinataires d'un NOUVEL avis : personnes ayant accès au dossier (règle de la fiche dossier)
+ * qui sont en dessous de l'auteur, plus son pair de commission.
  *
  * @return array user_id => ['nom' => ..., 'fonction' => ...], membres de la commission d'abord
  */
@@ -111,12 +173,10 @@ function avisDestinatairesPossibles($dossier_id, $auteur_id) {
     if (!function_exists('canAccessDossier')) {
         require_once __DIR__ . '/../modules/dossiers/functions.php';
     }
-
-    $fonctions_commission = [];
-    if ($c = avisCommission($dossier_id)) {
-        $fonctions_commission[(int) $c['cadre_dppg_id']][] = 'Inspecteur (cadre DPPG)';
-        $fonctions_commission[(int) $c['cadre_daj_id']][] = 'Cadre DAJ';
-        $fonctions_commission[(int) $c['chef_commission_id']][] = 'Chef de commission';
+    $auteur = avisUtilisateur($auteur_id);
+    $niveau_auteur = $auteur ? avisNiveau($dossier_id, $auteur_id, $auteur['role']) : null;
+    if ($niveau_auteur === null) {
+        return [];
     }
 
     $stmt = $pdo->prepare("SELECT id, nom, prenom, role FROM users
@@ -126,17 +186,19 @@ function avisDestinatairesPossibles($dossier_id, $auteur_id) {
 
     $commission = [];
     $autres = [];
+    $c = avisCommission($dossier_id);
+    $membres = $c ? array_map('intval', $c) : [];
     foreach ($stmt->fetchAll(PDO::FETCH_ASSOC) as $u) {
         $id = (int) $u['id'];
-        if (!canAccessDossier($dossier_id, $id, $u['role'])) {
+        $niveau = avisNiveau($dossier_id, $id, $u['role']);
+        $autorise = ($niveau !== null && $niveau < $niveau_auteur) || avisSontPairs($dossier_id, $auteur_id, $id);
+        if (!$autorise || !canAccessDossier($dossier_id, $id, $u['role'])) {
             continue;
         }
-        $entree = ['nom' => trim($u['prenom'] . ' ' . $u['nom'])];
-        if (isset($fonctions_commission[$id])) {
-            $entree['fonction'] = implode(' · ', $fonctions_commission[$id]);
+        $entree = ['nom' => trim($u['prenom'] . ' ' . $u['nom']), 'fonction' => avisFonction($dossier_id, $id, $u['role'])];
+        if (in_array($id, $membres, true)) {
             $commission[$id] = $entree;
         } else {
-            $entree['fonction'] = avisLibelleRole($u['role']);
             $autres[$id] = $entree;
         }
     }
@@ -144,10 +206,60 @@ function avisDestinatairesPossibles($dossier_id, $auteur_id) {
 }
 
 /**
- * Enregistre un avis et prévient ses destinataires.
+ * Supérieur(s) direct(s) de l'auteur sur ce dossier, destinataires d'un signalement.
+ * Inspecteur et cadre DAJ → chef de la commission ; au-delà → le rôle du niveau immédiatement supérieur.
+ * Pas de condition d'accès préalable : le supérieur direct reçoit l'accès au dossier avec le signalement.
+ *
+ * @return array user_id => ['nom' => ..., 'fonction' => ...]
+ */
+function avisSuperieursDirects($dossier_id, $auteur_id) {
+    global $pdo;
+    $auteur = avisUtilisateur($auteur_id);
+    $niveau = $auteur ? avisNiveau($dossier_id, $auteur_id, $auteur['role']) : null;
+    if ($niveau === null) {
+        return [];
+    }
+
+    $candidats = [];
+    if ($niveau === 1) {
+        $c = avisCommission($dossier_id);
+        if ($c && ($u = avisUtilisateur($c['chef_commission_id']))) {
+            $candidats[] = $u;
+        }
+    } elseif (isset(AVIS_ROLE_DU_NIVEAU[$niveau + 1])) {
+        $stmt = $pdo->prepare('SELECT id, nom, prenom, role FROM users WHERE role = ? AND actif = 1 ORDER BY nom, prenom');
+        $stmt->execute([AVIS_ROLE_DU_NIVEAU[$niveau + 1]]);
+        $candidats = $stmt->fetchAll(PDO::FETCH_ASSOC);
+    }
+
+    $liste = [];
+    foreach ($candidats as $u) {
+        if ((int) $u['id'] !== (int) $auteur_id) {
+            $liste[(int) $u['id']] = ['nom' => trim($u['prenom'] . ' ' . $u['nom']),
+                                      'fonction' => avisFonction($dossier_id, $u['id'], $u['role'])];
+        }
+    }
+    return $liste;
+}
+
+/** L'utilisateur peut-il ouvrir un nouvel échange (avis ou signalement) sur ce dossier ? */
+function avisPeutInitier($dossier_id, $user_id) {
+    return (bool) avisDestinatairesPossibles($dossier_id, $user_id) || (bool) avisSuperieursDirects($dossier_id, $user_id);
+}
+
+/* -------------------------------------------------------------------------
+ * Envoi
+ * ------------------------------------------------------------------------- */
+
+/**
+ * Enregistre un avis, un signalement ou une réponse, et prévient les destinataires.
+ *
+ * @param string   $nature    'avis' ou 'signalement' (ignoré pour une réponse)
+ * @param int|null $parent_id Avis auquel on répond
+ * @param string   $motif     Clé de AVIS_MOTIFS_SIGNALEMENT (signalement uniquement)
  * @return array ['ok' => bool, 'message' => string]
  */
-function avisEnvoyer($dossier_id, $auteur_id, $role, $message, array $destinataires, $parent_id = null) {
+function avisEnvoyer($dossier_id, $auteur_id, $message, array $destinataires, $parent_id = null, $nature = 'avis', $motif = null) {
     global $pdo;
     try {
         avisInstallerTables();
@@ -157,29 +269,17 @@ function avisEnvoyer($dossier_id, $auteur_id, $role, $message, array $destinatai
     }
 
     $message = trim((string) $message);
-    if (!avisPeutEcrire($dossier_id, $auteur_id, $role)) {
-        return ['ok' => false, 'message' => 'Vous ne pouvez pas donner d\'avis sur ce dossier.'];
-    }
     if ($message === '') {
-        return ['ok' => false, 'message' => 'L\'avis est vide.'];
+        return ['ok' => false, 'message' => 'Le message est vide.'];
     }
     if (mb_strlen($message) > 5000) {
-        return ['ok' => false, 'message' => 'L\'avis dépasse 5 000 caractères.'];
+        return ['ok' => false, 'message' => 'Le message dépasse 5 000 caractères.'];
     }
+    $destinataires = array_values(array_unique(array_map('intval', $destinataires)));
 
-    // Seuls les destinataires proposés sont acceptés (pas d'envoi à un utilisateur arbitraire)
-    $possibles = avisDestinatairesPossibles($dossier_id, $auteur_id);
-    $ids = array_values(array_unique(array_filter(array_map('intval', $destinataires), function ($id) use ($possibles) {
-        return isset($possibles[$id]);
-    })));
-    if (!$ids) {
-        return ['ok' => false, 'message' => 'Choisissez au moins un destinataire.'];
-    }
-
-    // Réponse : l'avis d'origine doit être sur ce dossier et visible de l'auteur de la réponse.
-    // Les réponses sont toujours rattachées à l'avis racine (fil à un seul niveau).
     if ($parent_id) {
-        $stmt = $pdo->prepare('SELECT a.id, a.parent_id FROM avis_dossier a
+        // Réponse : toujours permise à qui a reçu l'avis (ou l'a écrit), vers les participants de cet avis
+        $stmt = $pdo->prepare('SELECT a.id, a.parent_id, a.auteur_id FROM avis_dossier a
                                WHERE a.id = ? AND a.dossier_id = ?
                                  AND (a.auteur_id = ? OR EXISTS (SELECT 1 FROM avis_destinataires ad WHERE ad.avis_id = a.id AND ad.user_id = ?))');
         $stmt->execute([(int) $parent_id, $dossier_id, $auteur_id, $auteur_id]);
@@ -187,9 +287,40 @@ function avisEnvoyer($dossier_id, $auteur_id, $role, $message, array $destinatai
         if (!$parent) {
             return ['ok' => false, 'message' => 'L\'avis auquel vous répondez est introuvable.'];
         }
+        $stmt = $pdo->prepare('SELECT user_id FROM avis_destinataires WHERE avis_id = ?');
+        $stmt->execute([$parent['id']]);
+        $participants = array_map('intval', array_merge([$parent['auteur_id']], $stmt->fetchAll(PDO::FETCH_COLUMN)));
+        $autorises = array_diff($participants, [(int) $auteur_id]);
+        $ids = array_values(array_intersect($destinataires, $autorises));
         $parent_id = (int) ($parent['parent_id'] ?: $parent['id']);
-    } else {
+        $nature = 'avis';
+        $motif = null;
+    } elseif ($nature === 'signalement') {
+        // Signalement : uniquement au(x) supérieur(s) direct(s), motif obligatoire
+        if (!isset(AVIS_MOTIFS_SIGNALEMENT[$motif])) {
+            return ['ok' => false, 'message' => 'Choisissez le motif du signalement.'];
+        }
+        $ids = array_keys(avisSuperieursDirects($dossier_id, $auteur_id));
+        if (!$ids) {
+            return ['ok' => false, 'message' => 'Aucun supérieur direct à qui adresser ce signalement.'];
+        }
         $parent_id = null;
+    } else {
+        // Avis : vers le bas ou entre pairs de la commission, parmi les personnes ayant accès au dossier
+        $possibles = avisDestinatairesPossibles($dossier_id, $auteur_id);
+        if (!$possibles) {
+            return ['ok' => false, 'message' => 'Vous ne pouvez pas adresser d\'avis sur ce dossier. Utilisez le signalement à votre supérieur.'];
+        }
+        $ids = array_values(array_filter($destinataires, function ($id) use ($possibles) { return isset($possibles[$id]); }));
+        if (count($ids) !== count(array_filter($destinataires))) {
+            return ['ok' => false, 'message' => 'Un des destinataires choisis n\'est pas autorisé.'];
+        }
+        $nature = 'avis';
+        $motif = null;
+        $parent_id = null;
+    }
+    if (!$ids) {
+        return ['ok' => false, 'message' => 'Choisissez au moins un destinataire.'];
     }
 
     // Réutilise la transaction de l'appelant s'il en a ouvert une
@@ -198,8 +329,8 @@ function avisEnvoyer($dossier_id, $auteur_id, $role, $message, array $destinatai
         if ($transaction_locale) {
             $pdo->beginTransaction();
         }
-        $pdo->prepare('INSERT INTO avis_dossier (dossier_id, parent_id, auteur_id, message) VALUES (?, ?, ?, ?)')
-            ->execute([$dossier_id, $parent_id, $auteur_id, $message]);
+        $pdo->prepare('INSERT INTO avis_dossier (dossier_id, parent_id, auteur_id, nature, motif, message) VALUES (?, ?, ?, ?, ?, ?)')
+            ->execute([$dossier_id, $parent_id, $auteur_id, $nature, $motif, $message]);
         $avis_id = (int) $pdo->lastInsertId();
         $stmt = $pdo->prepare('INSERT INTO avis_destinataires (avis_id, user_id) VALUES (?, ?)');
         foreach ($ids as $uid) {
@@ -211,8 +342,12 @@ function avisEnvoyer($dossier_id, $auteur_id, $role, $message, array $destinatai
                            SET ad.lu_le = NOW() WHERE (a.id = ? OR a.parent_id = ?) AND ad.user_id = ? AND ad.lu_le IS NULL')
                 ->execute([$parent_id, $parent_id, $auteur_id]);
         }
-        $noms = implode(', ', array_map(function ($id) use ($possibles) { return $possibles[$id]['nom']; }, $ids));
-        addHistoriqueDossier($dossier_id, $auteur_id, 'avis_emis', ($parent_id ? 'Réponse à un avis, adressée à : ' : 'Avis adressé à : ') . $noms);
+        $place = implode(',', array_fill(0, count($ids), '?'));
+        $stmt = $pdo->prepare("SELECT CONCAT(prenom, ' ', nom) FROM users WHERE id IN ($place) ORDER BY nom");
+        $stmt->execute($ids);
+        $noms = implode(', ', $stmt->fetchAll(PDO::FETCH_COLUMN));
+        $quoi = $parent_id ? 'Réponse à un avis' : ($nature === 'signalement' ? 'Signalement (' . AVIS_MOTIFS_SIGNALEMENT[$motif] . ')' : 'Avis');
+        addHistoriqueDossier($dossier_id, $auteur_id, 'avis_emis', $quoi . ' adressé à : ' . $noms);
         if ($transaction_locale) {
             $pdo->commit();
         }
@@ -221,27 +356,32 @@ function avisEnvoyer($dossier_id, $auteur_id, $role, $message, array $destinatai
             $pdo->rollBack();
         }
         error_log('Avis non enregistré : ' . $e->getMessage());
-        return ['ok' => false, 'message' => 'Erreur technique : l\'avis n\'a pas été enregistré.'];
+        return ['ok' => false, 'message' => 'Erreur technique : le message n\'a pas été enregistré.'];
     }
 
-    avisNotifier($dossier_id, $auteur_id, $message, $ids, (bool) $parent_id);
-    return ['ok' => true, 'message' => ($parent_id ? 'Réponse envoyée à ' : 'Avis envoyé à ') . $noms . '.'];
+    avisNotifier($dossier_id, $auteur_id, $message, $ids, $parent_id ? 'reponse' : $nature, $motif);
+    $libelle = $parent_id ? 'Réponse envoyée à ' : ($nature === 'signalement' ? 'Signalement envoyé à ' : 'Avis envoyé à ');
+    return ['ok' => true, 'message' => $libelle . $noms . '.'];
 }
 
-function avisNotifier($dossier_id, $auteur_id, $message, array $ids, $est_reponse = false) {
+/** @param string $type 'avis' | 'signalement' | 'reponse' */
+function avisNotifier($dossier_id, $auteur_id, $message, array $ids, $type = 'avis', $motif = null) {
     global $pdo;
     try {
         $stmt = $pdo->prepare('SELECT d.numero, u.prenom, u.nom FROM dossiers d, users u WHERE d.id = ? AND u.id = ?');
         $stmt->execute([$dossier_id, $auteur_id]);
         $info = $stmt->fetch(PDO::FETCH_ASSOC);
         $auteur = trim($info['prenom'] . ' ' . $info['nom']);
-        $titre = ($est_reponse ? 'Réponse de ' : 'Avis de ') . $auteur . ' — ' . $info['numero'];
+        $entetes = ['reponse' => 'Réponse de ', 'signalement' => 'Signalement de ', 'avis' => 'Avis de '];
+        $titre = ($entetes[$type] ?? 'Avis de ') . $auteur
+               . ($type === 'signalement' && $motif ? ' (' . AVIS_MOTIFS_SIGNALEMENT[$motif] . ')' : '')
+               . ' — ' . $info['numero'];
         $extrait = mb_strlen($message) > 300 ? mb_substr($message, 0, 300) . '…' : $message;
 
         $notif = $pdo->prepare("INSERT INTO notifications (user_id, type, titre, message, dossier_id, lue, date_creation)
-                                VALUES (?, 'avis_dossier', ?, ?, ?, 0, NOW())");
+                                VALUES (?, ?, ?, ?, ?, 0, NOW())");
         foreach ($ids as $uid) {
-            $notif->execute([$uid, $titre, $extrait, $dossier_id]);
+            $notif->execute([$uid, $type === 'signalement' ? 'avis_signalement' : 'avis_dossier', $titre, $extrait, $dossier_id]);
         }
 
         if (!function_exists('sendEmail')) {
@@ -251,8 +391,7 @@ function avisNotifier($dossier_id, $auteur_id, $message, array $ids, $est_repons
         $stmt = $pdo->prepare("SELECT email FROM users WHERE id IN ($place) AND email IS NOT NULL AND email <> ''");
         $stmt->execute($ids);
         $lien = url('modules/dossiers/view.php?id=' . (int) $dossier_id . '#avis');
-        $corps = '<p><strong>' . htmlspecialchars($auteur) . '</strong> vous adresse un avis sur le dossier <strong>'
-               . htmlspecialchars($info['numero']) . '</strong> :</p><blockquote>' . nl2br(htmlspecialchars($extrait))
+        $corps = '<p><strong>' . htmlspecialchars($titre) . '</strong></p><blockquote>' . nl2br(htmlspecialchars($extrait))
                . '</blockquote><p><a href="' . htmlspecialchars($lien) . '">Ouvrir le dossier</a></p>';
         foreach ($stmt->fetchAll(PDO::FETCH_COLUMN) as $email) {
             sendEmail($email, 'SGDI - ' . $titre, $corps);
@@ -262,6 +401,9 @@ function avisNotifier($dossier_id, $auteur_id, $message, array $ids, $est_repons
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Lecture
+ * ------------------------------------------------------------------------- */
 
 /**
  * Avis visibles par l'utilisateur sur un dossier (écrits par lui ou qui lui sont adressés),
@@ -271,7 +413,7 @@ function avisDuDossier($dossier_id, $user_id, $marquer_lus = true) {
     global $pdo;
     avisInstallerTables();
     $stmt = $pdo->prepare("
-        SELECT a.id, a.parent_id, a.dossier_id, a.message, a.date_creation, a.auteur_id,
+        SELECT a.id, a.parent_id, a.dossier_id, a.nature, a.motif, a.message, a.date_creation, a.auteur_id,
                ua.prenom AS auteur_prenom, ua.nom AS auteur_nom, ua.role AS auteur_role,
                GROUP_CONCAT(CONCAT(ud.prenom, ' ', ud.nom) ORDER BY ud.nom SEPARATOR ', ') AS destinataires,
                GROUP_CONCAT(ud.id) AS destinataires_ids,
@@ -337,8 +479,21 @@ function avisNonLus($user_id) {
     }
 }
 
+/* -------------------------------------------------------------------------
+ * Affichage
+ * ------------------------------------------------------------------------- */
+
 function avisH($s) {
     return htmlspecialchars((string) $s, ENT_QUOTES, 'UTF-8');
+}
+
+/** Pastille « Signalement · motif » (chaîne vide pour un avis ordinaire). */
+function avisBadgeNature(array $a) {
+    if (($a['nature'] ?? 'avis') !== 'signalement') {
+        return '';
+    }
+    return ' <span class="badge bg-warning text-dark"><i class="fas fa-flag me-1" aria-hidden="true"></i>Signalement · '
+         . avisH(AVIS_MOTIFS_SIGNALEMENT[$a['motif']] ?? 'Autre') . '</span>';
 }
 
 /**
@@ -379,8 +534,8 @@ function avisFormulaireReponse(array $a, $retour) {
          . '<button type="button" class="btn btn-outline-secondary btn-sm" onclick="this.form.hidden=true">Annuler</button></form>';
 }
 
-/** Un avis dans le fil : en-tête (auteur → destinataires · date), texte, bouton Répondre. */
-function avisRenduMessage(array $a, $peut_repondre, $retour, $est_reponse) {
+/** Un avis dans le fil : en-tête (auteur → destinataires · date), texte, bouton Répondre s'il a été reçu. */
+function avisRenduMessage(array $a, $retour, $est_reponse) {
     $user_id = (int) $_SESSION['user_id'];
     $de_moi = (int) $a['auteur_id'] === $user_id;
     $classes = trim(($est_reponse ? 'ms-3 ps-2 border-start border-2 mt-2' : '') . ($a['non_lu'] ? ' fw-semibold' : ''));
@@ -389,25 +544,22 @@ function avisRenduMessage(array $a, $peut_repondre, $retour, $est_reponse) {
           . ($est_reponse ? '<i class="fas fa-reply me-1" aria-hidden="true"></i>' : '')
           . ($de_moi ? 'Vous' : avisH($a['auteur_prenom'] . ' ' . $a['auteur_nom']))
           . ' → ' . avisH($a['destinataires']) . ' · ' . avisH(date('d/m/Y H:i', strtotime($a['date_creation'])))
+          . avisBadgeNature($a)
           . ($a['non_lu'] ? ' <span class="badge bg-primary">Nouveau</span>' : '') . '</div>'
           . '<div class="mt-1" style="white-space:pre-wrap">' . avisH($a['message']) . '</div>';
-    if (!$de_moi && $peut_repondre) {
+    if (!$de_moi && $a['recu']) {
         $html .= avisFormulaireReponse($a, $retour);
     }
     return $html . '</div>';
 }
 
 /**
- * Menu déroulant à choix multiple des destinataires (personnes ayant accès au dossier).
+ * Menu déroulant à choix multiple des destinataires.
  * Le bouton résume la sélection ; l'envoi est bloqué tant qu'aucun destinataire n'est choisi.
  */
 function avisMenuDestinataires($form_id, array $possibles) {
     $menu_id = $form_id . '-dest';
-    if (!$possibles) {
-        return '<p class="small text-muted">Aucune autre personne n\'a accès à ce dossier pour l\'instant.</p>';
-    }
 
-    // Résumé du bouton et validation : aucun envoi sans destinataire
     $js = "(function(m){var c=m.querySelectorAll('input[type=checkbox]:checked'),b=m.querySelector('.avis-dest-resume'),"
         . "n=Array.prototype.map.call(c,function(x){return x.dataset.nom;});"
         . "b.textContent=n.length?(n.length<=2?n.join(', '):n.slice(0,2).join(', ')+' +'+(n.length-2)):'Choisir les destinataires…';"
@@ -428,20 +580,20 @@ function avisMenuDestinataires($form_id, array $possibles) {
                . '<label class="form-check-label small w-100" for="' . $cid . '">' . avisH($p['nom'])
                . '<span class="d-block text-muted">' . avisH($p['fonction']) . '</span></label></div>';
     }
-    // Appliquer le résumé et la contrainte dès l'affichage
     return $html . '</div></div><script>' . $js . '</script>';
 }
 
 /**
  * Bloc « Avis sur le dossier » : fils de discussion (avis d'origine puis ses réponses),
- * suivis du formulaire pour un nouvel avis. À placer hors de tout autre <form>.
+ * suivis du formulaire « Nouvel avis » ou « Signalement ». À placer hors de tout autre <form>.
  */
 function avisBloc($dossier_id, $titre = 'Avis sur le dossier') {
     $user_id = (int) $_SESSION['user_id'];
-    $peut_ecrire = avisPeutEcrire($dossier_id, $user_id, $_SESSION['user_role']);
     $avis = avisDuDossier($dossier_id, $user_id);
+    $possibles = avisDestinatairesPossibles($dossier_id, $user_id);
+    $superieurs = avisSuperieursDirects($dossier_id, $user_id);
 
-    if (!$peut_ecrire && !$avis) {
+    if (!$possibles && !$superieurs && !$avis) {
         return '';
     }
 
@@ -458,30 +610,67 @@ function avisBloc($dossier_id, $titre = 'Avis sur le dossier') {
     } else {
         $html .= '<ul class="list-unstyled mb-3">';
         foreach (avisEnFils($avis) as $i => $f) {
-            $html .= '<li class="' . ($i ? 'border-top pt-2 mt-2' : '') . '">'
-                   . avisRenduMessage($f['racine'], $peut_ecrire, $retour, false);
+            $html .= '<li class="' . ($i ? 'border-top pt-2 mt-2' : '') . '">' . avisRenduMessage($f['racine'], $retour, false);
             foreach ($f['reponses'] as $r) {
-                $html .= avisRenduMessage($r, $peut_ecrire, $retour, true);
+                $html .= avisRenduMessage($r, $retour, true);
             }
             $html .= '</li>';
         }
         $html .= '</ul>';
     }
 
-    // 2. Nouvel avis
-    if ($peut_ecrire) {
-        $possibles = avisDestinatairesPossibles($dossier_id, $user_id);
-        $html .= '<form method="post" action="' . avisH(url('modules/dossiers/avis.php')) . '" id="' . $form_id . '"'
-               . ($avis ? ' class="border-top pt-3"' : '') . '>'
-               . '<input type="hidden" name="csrf_token" value="' . avisH(generateCSRFToken()) . '">'
-               . '<input type="hidden" name="dossier_id" value="' . (int) $dossier_id . '">'
-               . '<input type="hidden" name="retour" value="' . avisH($retour) . '">'
-               . '<label class="form-label small fw-semibold" for="' . $form_id . '-msg">Nouvel avis</label>'
-               . '<textarea class="form-control mb-2" id="' . $form_id . '-msg" name="message" rows="3" maxlength="5000" required '
-               . 'placeholder="Observations, points à vérifier sur le terrain, pièces à contrôler…"></textarea>'
-               . avisMenuDestinataires($form_id, $possibles)
-               . '<button type="submit" class="btn btn-primary btn-sm mt-2"' . ($possibles ? '' : ' disabled') . '>'
-               . '<i class="fas fa-paper-plane me-1" aria-hidden="true"></i> Envoyer l\'avis</button></form>';
+    // 2. Nouvel échange : avis (vers le bas / entre pairs) et/ou signalement au supérieur direct
+    if (!$possibles && !$superieurs) {
+        return $html . '</div></div>';
     }
-    return $html . '</div></div>';
+    $html .= '<form method="post" action="' . avisH(url('modules/dossiers/avis.php')) . '" id="' . $form_id . '"'
+           . ($avis ? ' class="border-top pt-3"' : '') . '>'
+           . '<input type="hidden" name="csrf_token" value="' . avisH(generateCSRFToken()) . '">'
+           . '<input type="hidden" name="dossier_id" value="' . (int) $dossier_id . '">'
+           . '<input type="hidden" name="retour" value="' . avisH($retour) . '">';
+
+    $les_deux = $possibles && $superieurs;
+    $mode_initial = $possibles ? 'avis' : 'signalement';
+    $niveau = avisNiveau($dossier_id, $user_id, $_SESSION['user_role']);
+    $libelle_avis = $niveau === 1 ? 'Message au cadre de la commission' : 'Avis à vos collaborateurs';
+    $noms_sup = implode(', ', array_map(function ($s) { return $s['nom'] . ' (' . $s['fonction'] . ')'; }, $superieurs));
+
+    if ($les_deux) {
+        // Basculer entre les deux : la partie masquée est désactivée (ni envoyée, ni contrôlée)
+        $bascule = "var f=this.form;f.querySelectorAll('[data-avis-mode]').forEach(function(s){var on=s.dataset.avisMode===this.value;"
+                 . "s.hidden=!on;s.disabled=!on;},this);";
+        $html .= '<div class="small fw-semibold mb-1">Type de message</div>';
+        foreach (['avis' => $libelle_avis, 'signalement' => 'Signalement à ' . $noms_sup] as $mode => $libelle) {
+            $rid = $form_id . '-mode-' . $mode;
+            $html .= '<div class="form-check"><input class="form-check-input" type="radio" name="nature" value="' . $mode . '" id="' . $rid . '"'
+                   . ($mode === $mode_initial ? ' checked' : '') . ' onchange="' . avisH($bascule) . '">'
+                   . '<label class="form-check-label small" for="' . $rid . '">' . avisH($libelle) . '</label></div>';
+        }
+    } else {
+        $html .= '<input type="hidden" name="nature" value="' . $mode_initial . '">';
+    }
+
+    $html .= '<label class="form-label small fw-semibold mt-2" for="' . $form_id . '-msg">'
+           . ($les_deux ? 'Message' : ($possibles ? 'Nouvel avis' : 'Signalement à votre supérieur')) . '</label>'
+           . '<textarea class="form-control mb-2" id="' . $form_id . '-msg" name="message" rows="3" maxlength="5000" required '
+           . 'placeholder="Observations, points à vérifier, anomalie constatée…"></textarea>';
+
+    if ($possibles) {
+        $html .= '<fieldset data-avis-mode="avis"' . ($mode_initial === 'avis' ? '' : ' hidden disabled') . '>'
+               . avisMenuDestinataires($form_id, $possibles) . '</fieldset>';
+    }
+    if ($superieurs) {
+        $html .= '<fieldset data-avis-mode="signalement"' . ($mode_initial === 'signalement' ? '' : ' hidden disabled') . '>'
+               . '<div class="small mb-2"><span class="fw-semibold">Adressé à :</span> ' . avisH($noms_sup) . '</div>'
+               . '<label class="small fw-semibold mb-1" for="' . $form_id . '-motif">Motif</label>'
+               . '<select class="form-select form-select-sm" id="' . $form_id . '-motif" name="motif" required>'
+               . '<option value="">Choisir le motif…</option>';
+        foreach (AVIS_MOTIFS_SIGNALEMENT as $cle => $libelle) {
+            $html .= '<option value="' . $cle . '">' . avisH($libelle) . '</option>';
+        }
+        $html .= '</select></fieldset>';
+    }
+
+    return $html . '<button type="submit" class="btn btn-primary btn-sm mt-2">'
+         . '<i class="fas fa-paper-plane me-1" aria-hidden="true"></i> Envoyer</button></form></div></div>';
 }

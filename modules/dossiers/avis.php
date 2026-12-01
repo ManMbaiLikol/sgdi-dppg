@@ -27,7 +27,8 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
         $destinataires = array_merge($destinataires, explode(',', (string) $_POST['destinataires_tous']));
     }
 
-    $r = avisEnvoyer($dossier_id, $user_id, $_SESSION['user_role'], $_POST['message'] ?? '', $destinataires, $parent_id);
+    $nature = ($_POST['nature'] ?? 'avis') === 'signalement' ? 'signalement' : 'avis';
+    $r = avisEnvoyer($dossier_id, $user_id, $_POST['message'] ?? '', $destinataires, $parent_id, $nature, $_POST['motif'] ?? null);
     redirect($retour_url, $r['message'], $r['ok'] ? 'success' : 'error');
 }
 
@@ -36,7 +37,7 @@ avisInstallerTables();
 $filtre = ($_GET['vue'] ?? 'recus') === 'envoyes' ? 'envoyes' : 'recus';
 
 // Colonnes communes : l'avis, son dossier, son auteur, ses destinataires et l'avis auquel il répond
-$colonnes = "a.id, a.parent_id, a.dossier_id, a.message, a.date_creation, a.auteur_id,
+$colonnes = "a.id, a.parent_id, a.dossier_id, a.nature, a.motif, a.message, a.date_creation, a.auteur_id,
              d.numero, d.nom_demandeur,
              ua.prenom AS auteur_prenom, ua.nom AS auteur_nom,
              (SELECT GROUP_CONCAT(CONCAT(u2.prenom, ' ', u2.nom) ORDER BY u2.nom SEPARATOR ', ')
@@ -64,15 +65,6 @@ if ($filtre === 'recus') {
 $stmt->execute([$user_id]);
 $avis = $stmt->fetchAll(PDO::FETCH_ASSOC);
 $nb_non_lus = avisNonLus($user_id);
-
-// Droit de répondre, calculé une fois par dossier
-$peut_repondre = [];
-foreach ($avis as $a) {
-    $did = (int) $a['dossier_id'];
-    if (!isset($peut_repondre[$did])) {
-        $peut_repondre[$did] = avisPeutEcrire($did, $user_id, $_SESSION['user_role']);
-    }
-}
 
 $retour = $_SERVER['REQUEST_URI'] ?? url('modules/dossiers/avis.php');
 $extrait = function ($texte, $max) {
@@ -113,6 +105,7 @@ require_once '../../includes/header.php';
                     </div>
                     <div class="small text-muted text-nowrap">
                         <?php echo date('d/m/Y H:i', strtotime($a['date_creation'])); ?>
+                        <?php echo avisBadgeNature($a); ?>
                         <?php if ($a['non_lu']): ?><span class="badge bg-primary ms-1">Nouveau</span><?php endif; ?>
                     </div>
                 </div>
@@ -136,7 +129,7 @@ require_once '../../includes/header.php';
 
                 <div class="mt-2<?php echo $a['non_lu'] ? ' fw-semibold' : ''; ?>" style="white-space:pre-wrap"><?php echo avisH($a['message']); ?></div>
 
-                <?php if ($filtre === 'recus' && $peut_repondre[(int) $a['dossier_id']]): ?>
+                <?php if ($filtre === 'recus'): // un avis reçu peut toujours recevoir une réponse ?>
                     <?php echo avisFormulaireReponse($a, $retour); ?>
                 <?php endif; ?>
             </li>
