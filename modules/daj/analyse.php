@@ -3,6 +3,7 @@
 require_once '../../includes/auth.php';
 require_once '../dossiers/functions.php';
 require_once 'functions.php';
+require_once '../../includes/avis.php';
 
 requireLogin();
 
@@ -214,6 +215,9 @@ require_once '../../includes/header.php';
                             <?php endif; ?>
                         </div>
                     </div>
+
+                    <!-- Avis des autres intervenants -->
+                    <div class="mt-3"><?php echo avisBloc((int) $dossier_id, 'Avis des intervenants'); ?></div>
                 </div>
 
                 <!-- Formulaire d'analyse DAJ -->

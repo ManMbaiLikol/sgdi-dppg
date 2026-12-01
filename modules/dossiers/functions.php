@@ -700,8 +700,8 @@ function getActionsPossibles($dossier, $user_role) {
                 $actions[] = ['action' => 'upload_documents', 'label' => 'Uploader documents', 'class' => 'info'];
             }
 
-            // Constituer la commission si pas encore créée
-            if (in_array($dossier['statut'], ['brouillon', 'en_cours'])) {
+            // Constituer la commission si pas encore créée (y compris après un paiement anticipé)
+            if (in_array($dossier['statut'], ['brouillon', 'cree', 'en_cours', 'note_transmise', 'paye'])) {
                 // Vérifier si une commission existe déjà
                 global $pdo;
                 $sql_check_comm = "SELECT id FROM commissions WHERE dossier_id = ?";
@@ -834,6 +834,18 @@ function canAccessDossier($dossier_id, $user_id, $user_role) {
         return true;
     }
 
+    // Destinataire d'un avis sur ce dossier : il doit pouvoir le consulter pour y répondre
+    try {
+        $stmt = $pdo->prepare("SELECT 1 FROM avis_destinataires ad JOIN avis_dossier a ON a.id = ad.avis_id
+                               WHERE a.dossier_id = ? AND ad.user_id = ? LIMIT 1");
+        $stmt->execute([$dossier_id, $user_id]);
+        if ($stmt->fetchColumn()) {
+            return true;
+        }
+    } catch (Exception $e) {
+        // Tables des avis pas encore créées : aucun avis reçu
+    }
+
     // Sous-directeur: peut voir les dossiers qu'il a visés OU où il est chef de commission
     if ($user_role === 'sous_directeur') {
         // Vérifier si visé
@@ -857,7 +869,8 @@ function canAccessDossier($dossier_id, $user_id, $user_role) {
     }
 
     // Ministre: peut voir les dossiers en attente de décision ou décidés
-    if ($user_role === 'ministre') {
+    // (le compte du Ministre porte le rôle « cabinet » ; « ministre » est conservé par compatibilité)
+    if (in_array($user_role, ['ministre', 'cabinet'], true)) {
         $stmt = $pdo->prepare("SELECT statut FROM dossiers WHERE id = ?");
         $stmt->execute([$dossier_id]);
         $statut = $stmt->fetchColumn();

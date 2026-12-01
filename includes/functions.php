@@ -371,9 +371,33 @@ function createNotification($dossier_id, $user_role, $message, $type = 'info') {
     global $pdo;
 
     try {
-        // Pour l'instant, on peut simplement logger ou ignorer
-        // La table notifications pourra être créée plus tard
-        error_log("Notification ($type) pour $user_role: $message (dossier $dossier_id)");
+        // Pour un rôle de commission, seul le membre de la commission de CE dossier est prévenu
+        $colonnes = ['cadre_dppg' => 'cadre_dppg_id', 'cadre_daj' => 'cadre_daj_id', 'chef_commission' => 'chef_commission_id'];
+        $ids = [];
+        if ($dossier_id && isset($colonnes[$user_role])) {
+            $stmt = $pdo->prepare("SELECT {$colonnes[$user_role]} FROM commissions WHERE dossier_id = ?");
+            $stmt->execute([$dossier_id]);
+            $ids = array_filter([(int) $stmt->fetchColumn()]);
+        }
+        if (!$ids) {
+            $stmt = $pdo->prepare("SELECT id FROM users WHERE role = ? AND actif = 1");
+            $stmt->execute([$user_role]);
+            $ids = $stmt->fetchAll(PDO::FETCH_COLUMN);
+        }
+
+        $numero = '';
+        if ($dossier_id) {
+            $stmt = $pdo->prepare("SELECT numero FROM dossiers WHERE id = ?");
+            $stmt->execute([$dossier_id]);
+            $numero = (string) $stmt->fetchColumn();
+        }
+        $titre = $numero !== '' ? "Dossier $numero" : 'Notification SGDI';
+
+        $stmt = $pdo->prepare("INSERT INTO notifications (user_id, type, titre, message, dossier_id, lue, date_creation)
+                               VALUES (?, ?, ?, ?, ?, 0, NOW())");
+        foreach ($ids as $uid) {
+            $stmt->execute([$uid, $type, $titre, strip_tags($message), $dossier_id ?: null]);
+        }
         return true;
 
     } catch (Exception $e) {

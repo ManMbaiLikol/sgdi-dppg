@@ -44,7 +44,7 @@ function getTachesAFaire($role, $user_id) {
                 tacheCompter("SELECT COUNT(*) FROM dossiers WHERE statut = 'inspecte'"),
                 'fa-stamp', 'visa', url('modules/dossiers/viser_inspections.php'));
             $ajouter('Constituer la commission', '3 membres obligatoires : cadre DPPG, cadre DAJ, chef de commission',
-                tacheCompter("SELECT COUNT(*) FROM dossiers d WHERE d.statut IN ('brouillon', 'cree', 'en_cours')
+                tacheCompter("SELECT COUNT(*) FROM dossiers d WHERE d.statut IN ('brouillon', 'cree', 'en_cours', 'note_transmise', 'paye')
                               AND NOT EXISTS (SELECT 1 FROM commissions c WHERE c.dossier_id = d.id)"),
                 'fa-users', 'preparation', url('modules/dossiers/list.php?statut=en_cours'));
             $ajouter('Émettre la note de frais', 'Commission constituée, note non générée',
@@ -147,6 +147,13 @@ function getTachesAFaire($role, $user_id) {
                 tacheCompter("SELECT COUNT(*) FROM dossiers WHERE coordonnees_gps IS NULL OR coordonnees_gps = ''"),
                 'fa-location-crosshairs', 'paiement', url('modules/admin_gps/rapprochement.php'));
             break;
+    }
+
+    // Avis reçus d'autres intervenants, à lire (toutes fonctions)
+    $avis = tacheCompter("SELECT COUNT(*) FROM avis_destinataires WHERE user_id = ? AND lu_le IS NULL", [$user_id]);
+    if ($avis > 0 || in_array($role, ['cadre_dppg', 'cadre_daj'], true)) {
+        $ajouter('Avis reçus à lire', 'Observations adressées par les autres intervenants sur vos dossiers',
+            $avis, 'fa-comments', 'attention', url('modules/dossiers/avis.php'));
     }
 
     // Tâches en attente d'abord, en conservant l'ordre d'urgence défini ci-dessus

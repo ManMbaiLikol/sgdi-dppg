@@ -2,6 +2,7 @@
 require_once '../../includes/auth.php';
 require_once '../dossiers/functions.php';
 require_once 'functions.php';
+require_once '../../includes/avis.php';
 
 requireLogin();
 
@@ -459,6 +460,9 @@ include '../../includes/header.php';
             <?php endif; ?>
         </div>
     <?php endif; ?>
+
+    <!-- Avis reçus des autres intervenants (hors du formulaire de la fiche) -->
+    <?php echo avisBloc((int) $dossier_id, 'Avis des intervenants sur ce dossier'); ?>
 
     <?php if (!$fiche): ?>
         <div class="card">

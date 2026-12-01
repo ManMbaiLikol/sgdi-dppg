@@ -6,6 +6,7 @@ require_once '../daj/functions.php';
 require_once '../../includes/huitaine_functions.php';
 require_once '../fiche_inspection/functions.php';
 require_once '../../includes/reprise_functions.php';
+require_once '../../includes/avis.php';
 
 requireLogin();
 
@@ -612,6 +613,9 @@ require_once '../../includes/header.php';
 
                 <!-- Sidebar avec infos complémentaires -->
                 <div class="col-lg-4">
+                    <!-- Avis échangés entre intervenants -->
+                    <?php echo avisBloc($dossier_id); ?>
+
                     <!-- Commission -->
                     <?php if ($dossier['commission_date']): ?>
                     <div class="card mb-4">

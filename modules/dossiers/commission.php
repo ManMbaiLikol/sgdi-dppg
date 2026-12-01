@@ -17,7 +17,9 @@ if (!$dossier) {
 }
 
 // Vérifier si le dossier peut avoir une commission
-if (!in_array($dossier['statut'], ['brouillon', 'en_cours'])) {
+// « paye » : paiement anticipé, la commission est constituée après coup (force majeure, dossier avancé)
+$deja_paye = $dossier['statut'] === 'paye';
+if (!in_array($dossier['statut'], ['brouillon', 'cree', 'en_cours', 'note_transmise', 'paye'])) {
     redirect(url('modules/dossiers/view.php?id=' . $dossier_id),
             'Ce dossier n\'est pas au stade de constitution de commission', 'error');
 }
@@ -114,17 +116,34 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST') {
                 ]);
 
                 if ($result) {
-                    // Changer le statut du dossier (sans transaction interne)
-                    $sql = "UPDATE dossiers SET statut = ? WHERE id = ?";
-                    $stmt = $pdo->prepare($sql);
-                    $stmt->execute(['en_cours', $dossier_id]);
+                    // Un dossier en création passe « en cours » ; un dossier déjà payé (ou dont la
+                    // note est transmise) garde son statut pour ne pas faire reculer le circuit.
+                    $ancien_statut = $dossier['statut'];
+                    $nouveau_statut = in_array($ancien_statut, ['brouillon', 'cree']) ? 'en_cours' : $ancien_statut;
+                    if ($nouveau_statut !== $ancien_statut) {
+                        $stmt = $pdo->prepare("UPDATE dossiers SET statut = ? WHERE id = ?");
+                        $stmt->execute([$nouveau_statut, $dossier_id]);
+                    }
 
-                    // Note: Table historique_dossier non disponible
-                    // L'historique sera géré plus tard si nécessaire
+                    addHistoriqueDossier($dossier_id, $_SESSION['user_id'], 'constitution_commission',
+                        'Commission constituée' . ($deja_paye ? ' après paiement anticipé' : ''),
+                        $ancien_statut, $nouveau_statut);
 
                     $pdo->commit();
+
+                    // Sur un dossier déjà payé, les membres peuvent commencer tout de suite
+                    if ($deja_paye) {
+                        $msg = 'Vous êtes membre de la commission du dossier ' . $dossier['numero']
+                             . ', déjà payé : l\'analyse juridique et l\'inspection peuvent commencer.';
+                        foreach (['chef_commission', 'cadre_dppg', 'cadre_daj'] as $fonction) {
+                            createNotification($dossier_id, $fonction, $msg, 'commission_constituee');
+                        }
+                    }
+
                     redirect(url('modules/dossiers/view.php?id=' . $dossier_id),
-                            'Commission constituée avec succès. Le dossier passe en statut "En cours"', 'success');
+                            $deja_paye
+                                ? 'Commission constituée. Le dossier étant déjà payé, les membres ont été prévenus.'
+                                : 'Commission constituée avec succès. Le dossier passe en statut "En cours"', 'success');
                 } else {
                     throw new Exception('Erreur lors de la création de la commission');
                 }

@@ -429,6 +429,11 @@ function createEmailLogsTable() {
     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4";
 
     try {
+        // Un CREATE TABLE valide implicitement la transaction en cours (paiement, visa…) :
+        // ne le lancer que si la table manque et hors transaction.
+        if ($pdo->query("SHOW TABLES LIKE 'email\\_logs'")->fetchColumn() || $pdo->inTransaction()) {
+            return;
+        }
         $pdo->exec($sql);
     } catch (Exception $e) {
         error_log("Erreur création table email_logs: " . $e->getMessage());
