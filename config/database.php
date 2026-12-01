@@ -2,6 +2,20 @@
 // Configuration de la base de données - SGDI MVP
 // Support des variables d'environnement pour Railway.app
 
+// Charger le .env local avant de lire la configuration BD
+// (config/app.php est chargé après ce fichier, trop tard pour DB_*)
+$envFile = __DIR__ . '/../.env';
+if (file_exists($envFile)) {
+    foreach (file($envFile, FILE_IGNORE_NEW_LINES | FILE_SKIP_EMPTY_LINES) as $line) {
+        if (strpos(trim($line), '#') === 0 || strpos($line, '=') === false) continue;
+        list($key, $value) = array_map('trim', explode('=', $line, 2));
+        if ($key !== '' && !isset($_ENV[$key]) && getenv($key) === false) {
+            $_ENV[$key] = $value;
+            putenv("$key=$value");
+        }
+    }
+}
+
 // Helper pour récupérer les variables d'environnement (compatible Railway)
 function getEnvVar($key, $default = '') {
     return $_ENV[$key] ?? $_SERVER[$key] ?? getenv($key) ?: $default;
