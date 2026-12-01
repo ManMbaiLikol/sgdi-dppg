@@ -599,7 +599,7 @@ function geolocContexteSatellite(array $dossier) {
         $localite = geolocPropositions()['dossiers'][$dossier['id']]['localite'] ?? null;
         if ($localite) $depart = ['lat' => $localite['lat'], 'lon' => $localite['lon'], 'origine' => 'localite', 'nom' => $localite['nom']];
     }
-    if (!$depart) return ['depart' => null, 'stations' => [], 'dossiers' => []];
+    if (!$depart) return ['depart' => null, 'stations' => [], 'dossiers' => [], 'station_actuelle' => null];
 
     // Dossiers déjà placés précisément autour (hors celui-ci)
     $voisins = [];
@@ -629,7 +629,14 @@ function geolocContexteSatellite(array $dossier) {
                        'accord' => geolocMemeMarque($dossier['nom_demandeur'], $marque, $p) ? 'meme' : ($sans_nom ? 'sans_nom' : 'autre'),
                        'occupee' => $occupee];
     }
-    return ['depart' => $depart, 'stations' => $stations, 'dossiers' => $voisins];
+    // Station OSM sur laquelle se trouve la position actuelle (attribution automatique)
+    $actuelle = null;
+    if ($depart['origine'] === 'position') {
+        foreach ($stations as $s) {
+            if (geolocDistance($depart['lat'], $depart['lon'], $s['lat'], $s['lon']) < GEOLOC_DISTANCE_DEJA_UTILISEE) { $actuelle = $s; break; }
+        }
+    }
+    return ['depart' => $depart, 'stations' => $stations, 'dossiers' => $voisins, 'station_actuelle' => $actuelle];
 }
 
 /**

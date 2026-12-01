@@ -168,6 +168,9 @@ echo uiPageHeader(
                 <dt>Lieu</dt><dd><?php echo sanitize($lieu ?: '—'); ?></dd>
                 <dt>Zone</dt><dd><?php echo sanitize($admin ?: '—'); ?></dd>
                 <dt>Position</dt><dd><?php echo $dossier['coordonnees_gps'] ? sanitize($dossier['source_gps'] ?: 'Source inconnue') : 'Aucune'; ?></dd>
+                <?php if (!empty($c['station_actuelle'])): ?>
+                <dt>Point OSM</dt><dd>« <?php echo sanitize($c['station_actuelle']['nom']); ?> » <span class="text-muted-sgdi">(saisi par un contributeur OpenStreetMap, parfois décalé de quelques dizaines de mètres)</span></dd>
+                <?php endif; ?>
             </dl>
 
             <?php if (!$depart): ?>
@@ -222,7 +225,8 @@ echo uiPageHeader(
             </div>
             <div class="d-flex flex-wrap gap-2 small">
                 <a href="<?php echo url('modules/dossiers/view.php?id=' . (int) $dossier['id']); ?>" target="_blank" rel="noopener"><i class="fas fa-folder-open"></i> Fiche du dossier</a>
-                <a href="#" id="lien-google" target="_blank" rel="noopener"><i class="fas fa-up-right-from-square"></i> Google Maps</a>
+                <a href="#" id="lien-google" target="_blank" rel="noopener"><i class="fas fa-up-right-from-square"></i> Repère sur Google Maps</a>
+                <a href="https://www.google.com/maps/search/?api=1&amp;query=<?php echo rawurlencode('station ' . $dossier['nom_demandeur'] . ' ' . $dossier['ville'] . ' Cameroun'); ?>" target="_blank" rel="noopener"><i class="fas fa-magnifying-glass"></i> Chercher « <?php echo sanitize($dossier['nom_demandeur'] . ' ' . $dossier['ville']); ?> » sur Google Maps</a>
                 <a href="#" id="lien-osm" target="_blank" rel="noopener"><i class="fas fa-up-right-from-square"></i> OpenStreetMap</a>
             </div>
         </div>
@@ -278,7 +282,7 @@ echo uiPageHeader(
             html: '<svg width="28" height="40" viewBox="0 0 28 40" aria-hidden="true"><path d="M14 39C14 39 27 23.5 27 13.5A13 13 0 0 0 1 13.5C1 23.5 14 39 14 39Z" fill="#e53935" stroke="#fff" stroke-width="2"/><circle cx="14" cy="13.5" r="4.5" fill="#fff"/></svg>' });
     }
     function majLiens(p) {
-        document.getElementById('lien-google').href = 'https://www.google.com/maps/@' + p.lat.toFixed(6) + ',' + p.lng.toFixed(6) + ',120m/data=!3m1!1e3';
+        document.getElementById('lien-google').href = 'https://www.google.com/maps/search/?api=1&query=' + p.lat.toFixed(6) + '%2C' + p.lng.toFixed(6);
         document.getElementById('lien-osm').href = 'https://www.openstreetmap.org/?mlat=' + p.lat.toFixed(6) + '&mlon=' + p.lng.toFixed(6) + '#map=19/' + p.lat.toFixed(6) + '/' + p.lng.toFixed(6);
     }
     function placer(p) {
