@@ -63,6 +63,7 @@ exports/
 # Synchronisation desktop/laptop : partagés entre les deux postes
 !debut_session.bat
 !fin_session.bat
+!publier_en_ligne.bat
 
 # IDE
 .vscode/
