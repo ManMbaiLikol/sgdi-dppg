@@ -525,3 +525,169 @@ function geolocIgnorer($dossier_id, $user_id) {
     }
     return false;
 }
+
+// ==================== Validation sur image satellite ====================
+// Une personne place (ou confirme) la station sur l'image satellite : position vérifiée à l'œil,
+// indépendante de la couverture d'OpenStreetMap. Jamais modifiée par le contrôle des correspondances OSM.
+
+define('GEOLOC_SCORE_SATELLITE', 90);
+define('GEOLOC_SOURCE_SATELLITE', 'Image satellite (position validée)');
+define('GEOLOC_ACTION_INTROUVABLE_IMAGE', 'revue_satellite_introuvable');
+define('GEOLOC_RAYON_CONTEXTE', 4000); // stations OSM et dossiers affichés autour de la position à vérifier
+
+/**
+ * Catégories de la file de validation, de la plus rapide à traiter à la plus longue
+ * [code => [libellé, aide, condition SQL, paramètres]]
+ */
+function geolocCategoriesSatellite() {
+    $introuvable = "d.id IN (SELECT h.dossier_id FROM historique h WHERE h.action = '" . GEOLOC_ACTION_INTROUVABLE_IMAGE . "')";
+    return [
+        'a_verifier' => ['À vérifier', 'Station OSM attribuée automatiquement : confirmez-la ou déplacez le repère',
+                         "d.source_gps LIKE ? AND NOT $introuvable", ['OSM (attribution automatique%']],
+        'approx' => ['Approximatives', 'Placée au centre de la localité : cherchez la station sur l\'image',
+                     "d.source_gps = ? AND NOT $introuvable", [GEOLOC_SOURCE_APPROX]],
+        'sans' => ['Sans position', 'Aucune coordonnée : retrouvez la localité puis la station',
+                   "(d.coordonnees_gps IS NULL OR d.coordonnees_gps = '') AND NOT $introuvable", []],
+        'introuvables' => ['Introuvables sur l\'image', 'Déjà examinées sans succès : à relever sur le terrain',
+                           "$introuvable AND (d.source_gps IS NULL OR d.source_gps <> ?)", [GEOLOC_SOURCE_SATELLITE]],
+    ];
+}
+
+/**
+ * File de validation : dossiers historiques d'une catégorie, groupés par localité pour rester dans la même zone
+ * @param array $filtres ['categorie', 'region', 'marque']
+ * @return array ['dossiers' => [...], 'compteurs' => [code => n], 'validees' => n]
+ */
+function geolocFileSatellite(array $filtres) {
+    global $pdo;
+    $categories = geolocCategoriesSatellite();
+    $code = isset($categories[$filtres['categorie'] ?? '']) ? $filtres['categorie'] : 'a_verifier';
+
+    $where = ['d.est_historique = 1'];
+    $params = [];
+    if (($filtres['region'] ?? '') !== '') { $where[] = 'd.region = ?'; $params[] = $filtres['region']; }
+    if (($filtres['marque'] ?? '') !== '') { $where[] = 'd.nom_demandeur = ?'; $params[] = $filtres['marque']; }
+
+    $compteurs = [];
+    foreach ($categories as $c => $def) {
+        $stmt = $pdo->prepare('SELECT COUNT(*) FROM dossiers d WHERE ' . implode(' AND ', array_merge($where, [$def[2]])));
+        $stmt->execute(array_merge($params, $def[3]));
+        $compteurs[$c] = (int) $stmt->fetchColumn();
+    }
+    $stmt = $pdo->prepare('SELECT COUNT(*) FROM dossiers d WHERE ' . implode(' AND ', $where) . ' AND d.source_gps = ?');
+    $stmt->execute(array_merge($params, [GEOLOC_SOURCE_SATELLITE]));
+    $validees = (int) $stmt->fetchColumn();
+
+    $stmt = $pdo->prepare('SELECT d.id, d.numero, d.nom_demandeur, d.region, d.departement, d.arrondissement, d.ville, d.quartier, d.lieu_dit,
+                                  d.coordonnees_gps, d.source_gps, d.score_matching_osm
+                           FROM dossiers d WHERE ' . implode(' AND ', array_merge($where, [$categories[$code][2]])) . '
+                           ORDER BY d.region, d.ville, d.nom_demandeur, d.id');
+    $stmt->execute(array_merge($params, $categories[$code][3]));
+    return ['categorie' => $code, 'dossiers' => $stmt->fetchAll(), 'compteurs' => $compteurs, 'validees' => $validees];
+}
+
+/**
+ * Ce qu'il faut afficher sur l'image pour un dossier : point de départ, stations OSM et dossiers déjà placés alentour
+ */
+function geolocContexteSatellite(array $dossier) {
+    global $pdo;
+    $position = parseGPSCoordinates((string) $dossier['coordonnees_gps']);
+    $depart = $position ? ['lat' => $position['latitude'], 'lon' => $position['longitude'], 'origine' => 'position'] : null;
+    $localite = null;
+    if (!$depart) {
+        // Pas de coordonnées : centre de la localité retrouvée dans OSM
+        $localite = geolocPropositions()['dossiers'][$dossier['id']]['localite'] ?? null;
+        if ($localite) $depart = ['lat' => $localite['lat'], 'lon' => $localite['lon'], 'origine' => 'localite', 'nom' => $localite['nom']];
+    }
+    if (!$depart) return ['depart' => null, 'stations' => [], 'dossiers' => []];
+
+    // Dossiers déjà placés précisément autour (hors celui-ci)
+    $voisins = [];
+    $stmt = $pdo->prepare("SELECT id, numero, nom_demandeur, coordonnees_gps, source_gps, score_matching_osm FROM dossiers
+                           WHERE id <> ? AND coordonnees_gps IS NOT NULL AND coordonnees_gps <> '' AND (source_gps IS NULL OR source_gps <> ?)");
+    $stmt->execute([$dossier['id'], GEOLOC_SOURCE_APPROX]);
+    foreach ($stmt as $r) {
+        $c = parseGPSCoordinates($r['coordonnees_gps']);
+        if (!$c || abs($c['latitude'] - $depart['lat']) > .05 || abs($c['longitude'] - $depart['lon']) > .05) continue;
+        if (geolocDistance($depart['lat'], $depart['lon'], $c['latitude'], $c['longitude']) > GEOLOC_RAYON_CONTEXTE) continue;
+        $voisins[] = ['lat' => $c['latitude'], 'lon' => $c['longitude'], 'nom' => $r['nom_demandeur'], 'numero' => $r['numero'],
+                      'verifie' => (int) $r['score_matching_osm'] >= GEOLOC_SCORE_CHOIX];
+    }
+
+    // Stations OSM autour : même marque que le dossier, ou non
+    $marque = osmMarque(['name' => $dossier['nom_demandeur']]);
+    $stations = [];
+    foreach (osmDonnees()['points'] as $p) {
+        if ($p[2] !== 'station' || abs($p[0] - $depart['lat']) > .05 || abs($p[1] - $depart['lon']) > .05) continue;
+        if (geolocDistance($depart['lat'], $depart['lon'], $p[0], $p[1]) > GEOLOC_RAYON_CONTEXTE) continue;
+        $occupee = null;
+        foreach ($voisins as $v) {
+            if (geolocDistance($v['lat'], $v['lon'], $p[0], $p[1]) < GEOLOC_DISTANCE_DEJA_UTILISEE) { $occupee = $v['nom']; break; }
+        }
+        $sans_nom = trim(($p[8] ?? '') . $p[3]) === '';
+        $stations[] = ['lat' => $p[0], 'lon' => $p[1], 'nom' => $p[3] ?: 'Station sans nom', 'marque' => $p[4],
+                       'accord' => geolocMemeMarque($dossier['nom_demandeur'], $marque, $p) ? 'meme' : ($sans_nom ? 'sans_nom' : 'autre'),
+                       'occupee' => $occupee];
+    }
+    return ['depart' => $depart, 'stations' => $stations, 'dossiers' => $voisins];
+}
+
+/**
+ * Enregistre la position validée sur l'image satellite.
+ * Refusée si l'emplacement est une station OSM d'une autre marque (OpenStreetMap fait foi sur l'identité)
+ * ou s'il est déjà occupé par un autre dossier.
+ * @return array [bool ok, string message]
+ */
+function geolocValiderSatellite($dossier_id, $lat, $lon, $user_id) {
+    global $pdo;
+    $stmt = $pdo->prepare('SELECT id, numero, nom_demandeur, coordonnees_gps, source_gps FROM dossiers WHERE id = ? AND est_historique = 1');
+    $stmt->execute([$dossier_id]);
+    $dossier = $stmt->fetch();
+    if (!$dossier) return [false, 'Dossier historique introuvable.'];
+    if (!is_numeric($lat) || !is_numeric($lon) || osmRegionDuPoint((float) $lat, (float) $lon) === '') {
+        return [false, 'La position doit se trouver au Cameroun.'];
+    }
+    $lat = round((float) $lat, 6);
+    $lon = round((float) $lon, 6);
+
+    foreach (osmDonnees()['points'] as $p) {
+        if ($p[2] !== 'station' || abs($p[0] - $lat) > .001 || abs($p[1] - $lon) > .001) continue;
+        if (geolocDistance($lat, $lon, $p[0], $p[1]) >= GEOLOC_DISTANCE_DEJA_UTILISEE) continue;
+        if (trim(($p[8] ?? '') . $p[3]) !== '' && !geolocNomsCompatibles($dossier['nom_demandeur'], $p)) {
+            return [false, 'Cet emplacement est la station « ' . ($p[3] ?: $p[4]) . ' » (' . $p[4] . ') dans OpenStreetMap, qui fait foi sur l\'identité des stations. '
+                         . 'Choisissez une autre station, ou marquez le dossier « Introuvable sur l\'image ».'];
+        }
+    }
+    $stmt = $pdo->prepare("SELECT numero, nom_demandeur, coordonnees_gps FROM dossiers
+                           WHERE id <> ? AND coordonnees_gps IS NOT NULL AND coordonnees_gps <> '' AND (source_gps IS NULL OR source_gps <> ?)");
+    $stmt->execute([$dossier_id, GEOLOC_SOURCE_APPROX]);
+    foreach ($stmt as $r) {
+        $c = parseGPSCoordinates($r['coordonnees_gps']);
+        if ($c && abs($c['latitude'] - $lat) < .001 && abs($c['longitude'] - $lon) < .001
+            && geolocDistance($lat, $lon, $c['latitude'], $c['longitude']) < GEOLOC_DISTANCE_DEJA_UTILISEE) {
+            return [false, 'Cet emplacement est déjà attribué au dossier ' . $r['numero'] . ' (' . $r['nom_demandeur'] . ').'];
+        }
+    }
+
+    $stmt = $pdo->prepare('UPDATE dossiers SET coordonnees_gps = ?, latitude = ?, longitude = ?, source_gps = ?, score_matching_osm = ?
+                           WHERE id = ? AND est_historique = 1');
+    $stmt->execute([$lat . ',' . $lon, $lat, $lon, GEOLOC_SOURCE_SATELLITE, GEOLOC_SCORE_SATELLITE, $dossier_id]);
+    addHistoriqueDossier($dossier_id, $user_id, 'modification_gps',
+        'Position validée sur image satellite : ' . $lat . ',' . $lon
+        . ($dossier['coordonnees_gps'] ? ' (précédente : ' . $dossier['coordonnees_gps'] . ', ' . $dossier['source_gps'] . ')' : ''));
+    return [true, 'Dossier ' . $dossier['numero'] . ' (' . $dossier['nom_demandeur'] . ') : position validée.'];
+}
+
+/**
+ * Station introuvable sur l'image : la position actuelle est conservée, le dossier sort de la file (relevé terrain)
+ */
+function geolocIntrouvableSurImage($dossier_id, $user_id, $remarque = '') {
+    global $pdo;
+    $stmt = $pdo->prepare('SELECT numero FROM dossiers WHERE id = ? AND est_historique = 1');
+    $stmt->execute([$dossier_id]);
+    $numero = $stmt->fetchColumn();
+    if ($numero === false) return false;
+    addHistoriqueDossier($dossier_id, $user_id, GEOLOC_ACTION_INTROUVABLE_IMAGE,
+        'Station introuvable sur l\'image satellite : position à relever sur le terrain' . ($remarque !== '' ? ' — ' . $remarque : ''));
+    return $numero;
+}

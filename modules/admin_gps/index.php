@@ -209,8 +209,11 @@ require_once '../../includes/header.php';
             </h1>
             <p class="text-muted mb-0">Interface d'administration pour gérer les coordonnées géographiques</p>
         </div>
-        <div>
-            <a href="<?php echo url('modules/admin_gps/rapprochement.php'); ?>" class="btn btn-primary">
+        <div class="d-flex flex-wrap gap-2">
+            <a href="<?php echo url('modules/admin_gps/satellite.php'); ?>" class="btn btn-primary">
+                <i class="fas fa-satellite"></i> Validation sur image satellite
+            </a>
+            <a href="<?php echo url('modules/admin_gps/rapprochement.php'); ?>" class="btn btn-outline-primary">
                 <i class="fas fa-wand-magic-sparkles"></i> Rapprochement avec OpenStreetMap
             </a>
         </div>
