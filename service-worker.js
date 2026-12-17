@@ -3,23 +3,27 @@
  * Permet le fonctionnement offline et améliore les performances
  */
 
-const CACHE_NAME = 'sgdi-v1.1';
+const CACHE_NAME = 'sgdi-v2';
+
+// Chemins relatifs à l'emplacement du service worker :
+// fonctionne à la racine (Railway) comme en sous-dossier (WAMP /dppg-implantation/)
+const BASE = new URL('./', self.location).pathname;
+const OFFLINE_URL = BASE + 'offline.html';
 const CACHE_URLS = [
-    '/',
-    '/dashboard.php',
-    '/login.php',
-    '/assets/css/style.css',
-    '/assets/css/theme.css',
-    '/assets/css/responsive.css',
-    '/assets/js/app.js',
-    '/assets/js/theme.js',
-    '/assets/js/datatables-config.js',
-    '/manifest.json',
-    'https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/css/bootstrap.min.css',
-    'https://cdnjs.cloudflare.com/ajax/libs/font-awesome/6.0.0/css/all.min.css',
-    'https://code.jquery.com/jquery-3.6.0.min.js',
-    'https://cdn.jsdelivr.net/npm/bootstrap@5.1.3/dist/js/bootstrap.bundle.min.js'
+    OFFLINE_URL,
+    BASE + 'manifest.json'
 ];
+
+// Page de secours si même offline.html n'est pas disponible
+function offlineFallback() {
+    return new Response(
+        '<!DOCTYPE html><html lang="fr"><meta charset="UTF-8"><title>SGDI - hors ligne</title>' +
+        '<body style="font-family:sans-serif;text-align:center;padding:3rem">' +
+        '<h1>Serveur injoignable</h1><p>Le serveur SGDI ne répond pas pour le moment.</p>' +
+        '<button onclick="location.reload()">Réessayer</button></body></html>',
+        { status: 503, headers: { 'Content-Type': 'text/html; charset=UTF-8' } }
+    );
+}
 
 /**
  * Installation du Service Worker
@@ -31,7 +35,9 @@ self.addEventListener('install', (event) => {
         caches.open(CACHE_NAME)
             .then((cache) => {
                 console.log('[SW] Cache ouvert');
-                return cache.addAll(CACHE_URLS);
+                return Promise.all(CACHE_URLS.map((u) =>
+                    cache.add(u).catch((err) => console.warn('[SW] Non mis en cache:', u, err))
+                ));
             })
             .then(() => {
                 console.log('[SW] Fichiers mis en cache');
@@ -83,19 +89,16 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    // Ignorer les requêtes vers des domaines externes (sauf CDN)
+    // Domaines externes (CDN) : laissés au cache HTTP du navigateur
     const url = new URL(request.url);
-    if (url.origin !== location.origin &&
-        !url.host.includes('cdn.jsdelivr.net') &&
-        !url.host.includes('cdnjs.cloudflare.com') &&
-        !url.host.includes('code.jquery.com')) {
+    if (url.origin !== location.origin) {
         return;
     }
 
     // Fichiers statiques locaux (CSS, JS, images) : cache d'abord.
     // Leurs URL sont versionnées (?v=date de modification), donc un fichier
     // modifié a une nouvelle URL et sera téléchargé à nouveau.
-    if (url.origin === location.origin && url.pathname.includes('/assets/') && !url.pathname.includes('/assets/uploads/')) {
+    if (url.pathname.includes('/assets/') && !url.pathname.includes('/assets/uploads/')) {
         event.respondWith(
             caches.open(CACHE_NAME).then((cache) =>
                 cache.match(request).then((cached) => {
@@ -118,36 +121,18 @@ self.addEventListener('fetch', (event) => {
         return;
     }
 
-    event.respondWith(
-        fetch(request)
-            .then((response) => {
-                // Si la réponse est valide, la mettre en cache
-                if (response && response.status === 200 && response.type === 'basic') {
-                    const responseToCache = response.clone();
-
-                    caches.open(CACHE_NAME)
-                        .then((cache) => {
-                            cache.put(request, responseToCache);
-                        });
-                }
-
-                return response;
-            })
-            .catch(() => {
-                // Si offline, utiliser le cache
-                return caches.match(request)
-                    .then((cachedResponse) => {
-                        if (cachedResponse) {
-                            return cachedResponse;
-                        }
-
-                        // Si pas en cache, retourner une page offline
-                        if (request.headers.get('accept').includes('text/html')) {
-                            return caches.match('/offline.html');
-                        }
-                    });
-            })
-    );
+    // Pages et autres requêtes : réseau uniquement.
+    // Les pages HTML ne sont jamais mises en cache : elles contiennent des
+    // données personnelles et ne doivent pas survivre à la déconnexion.
+    if (request.mode === 'navigate') {
+        // Serveur injoignable : page hors ligne au lieu d'une erreur ERR_FAILED
+        event.respondWith(
+            fetch(request).catch(() =>
+                caches.match(OFFLINE_URL).then((cached) => cached || offlineFallback())
+            )
+        );
+    }
+    // Autres requêtes (AJAX, téléchargements) : non interceptées
 });
 
 /**
@@ -167,20 +152,20 @@ self.addEventListener('sync', (event) => {
 self.addEventListener('push', (event) => {
     const options = {
         body: event.data ? event.data.text() : 'Nouvelle notification SGDI',
-        icon: '/assets/images/icons/icon-192x192.png',
-        badge: '/assets/images/icons/icon-72x72.png',
+        icon: BASE + 'assets/images/icons/icon-192x192.png',
+        badge: BASE + 'assets/images/icons/icon-72x72.png',
         vibrate: [200, 100, 200],
         tag: 'sgdi-notification',
         actions: [
             {
                 action: 'open',
                 title: 'Ouvrir',
-                icon: '/assets/images/icons/icon-96x96.png'
+                icon: BASE + 'assets/images/icons/icon-96x96.png'
             },
             {
                 action: 'close',
                 title: 'Fermer',
-                icon: '/assets/images/icons/icon-96x96.png'
+                icon: BASE + 'assets/images/icons/icon-96x96.png'
             }
         ]
     };
@@ -198,7 +183,7 @@ self.addEventListener('notificationclick', (event) => {
 
     if (event.action === 'open') {
         event.waitUntil(
-            clients.openWindow('/')
+            clients.openWindow(BASE)
         );
     }
 });
@@ -220,7 +205,7 @@ async function syncDossiers() {
         // Envoyer les données au serveur
         for (const data of pendingData) {
             try {
-                const response = await fetch('/api/sync', {
+                const response = await fetch(BASE + 'api/sync', {
                     method: 'POST',
                     headers: {
                         'Content-Type': 'application/json'

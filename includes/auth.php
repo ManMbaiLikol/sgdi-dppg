@@ -129,6 +129,13 @@ function logoutUser() {
     }
 
     session_destroy();
+
+    // Nouvelle session vierge (nouvel identifiant) pour porter le message
+    // « déconnecté avec succès » jusqu'à la page de connexion
+    if (!headers_sent()) {
+        session_id(session_create_id());
+        session_start();
+    }
 }
 
 // Obtenir les informations de l'utilisateur connecté
